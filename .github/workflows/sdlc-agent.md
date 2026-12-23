@@ -102,6 +102,9 @@ jobs:
       target_id: ${{ inputs.target_id }}
       target_owner: ${{ inputs.target_owner }}
       target_name: ${{ inputs.target_name }}
+    # Resolves only in the called job's sdlc-reader environment; no job here declares it.
+    secrets:
+      SDLC_READER_PRIVATE_KEY: ${{ secrets.SDLC_READER_PRIVATE_KEY }}
   budget:
     runs-on: ubuntu-latest
     timeout-minutes: 1

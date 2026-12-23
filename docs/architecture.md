@@ -1424,11 +1424,13 @@ never requested. One target's failure is logged and does not stop the others.
 A target lifecycle uses the same stages, workers, and acceptance rules as a local
 one. Only source handoff and publication scope differ. The controller dispatches
 the agent and check workflows here with the target's repository ID, owner, and
-name. Each first calls the [source workflow](../.github/workflows/sdlc-source.yml),
-whose single job runs in the `sdlc-reader` environment with `contents: read` on
-this repository. It runs only from the default branch, as the controller App,
-at the dispatched control revision, and only for target jobs. Its pinned token
-action mints a Reader App token for that one target with Contents read.
+name. Each first calls the [source workflow](../.github/workflows/sdlc-source.yml)
+and passes it the Reader App key by name, which GitHub requires even for an
+environment secret. That workflow's single job runs in the `sdlc-reader`
+environment with `contents: read` on this repository. It runs only from the
+default branch, as the controller App, at the dispatched control revision, and
+only for target jobs. Its pinned token action mints a Reader App token for that
+one target with Contents read.
 
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
@@ -1490,8 +1492,11 @@ While any registered target is enabled, the controller's Node step also receives
 the key to mint per-target installation tokens; otherwise only the pinned token
 action reads it. No receipt, source, target, or worker workflow receives it.
 The Reader App key belongs only to `sdlc-reader`, where only the source job's
-pinned token action reads it. That job never checks out or executes target code,
-and target source reaches candidate jobs only as a digest-bound bundle artifact.
+pinned token action reads it. The agent and check workflows name the key when
+they call the source workflow, but none of their own jobs declares that
+environment, so none receives its value. The source job never checks out or
+executes target code, and target source reaches candidate jobs only as a
+digest-bound bundle artifact.
 Agent inference credentials belong to `sdlc-agent`; they do not grant the
 controller's repository publishing authority. The CodeQL job has scoped
 `security-events: write`, but no App token and no candidate build.

@@ -166,6 +166,7 @@ test('target read access stays in the Reader-zone source job and never reaches c
   const sourceText = readFileSync('.github/workflows/sdlc-source.yml', 'utf8');
   const workflow = parse(sourceText);
   assert.deepEqual(Object.keys(workflow.on), ['workflow_call']);
+  assert.deepEqual(workflow.on.workflow_call.secrets, { SDLC_READER_PRIVATE_KEY: { required: true } });
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   const job = workflow.jobs.source;
   assert.equal(job.environment, 'sdlc-reader');
@@ -185,7 +186,8 @@ test('target read access stays in the Reader-zone source job and never reaches c
   assert.equal(worker.env!.SDLC_READER_TOKEN, '${{ steps.reader.outputs.token }}');
   assert.ok(steps.indexOf(token) < steps.indexOf(worker));
   assert.equal(steps.at(-1)!.with!.name, 'sdlc-source');
-  assert.equal((sourceText.match(/SDLC_READER_PRIVATE_KEY/g) ?? []).length, 1);
+  // Declared once for callers and read once, by the token action.
+  assert.equal((sourceText.match(/SDLC_READER_PRIVATE_KEY/g) ?? []).length, 2);
   assert.equal(sourceText.includes('SDLC_APP_PRIVATE_KEY'), false);
 
   const checks = read('sdlc-checks.yml');
@@ -195,7 +197,9 @@ test('target read access stays in the Reader-zone source job and never reaches c
     assert.equal(caller.uses, './.github/workflows/sdlc-source.yml');
     assert.equal(caller.if, "inputs.target_id != ''");
     assert.deepEqual(caller.permissions, { contents: 'read' });
-    assert.equal(caller.secrets, undefined);
+    // GitHub passes a called workflow no secret its caller does not name, even an environment secret,
+    // and an unpassed one silently resolves to an empty string. Callers name only the reader key.
+    assert.deepEqual(caller.secrets, { SDLC_READER_PRIVATE_KEY: '${{ secrets.SDLC_READER_PRIVATE_KEY }}' });
     assert.deepEqual(Object.keys(caller.with).sort(), Object.keys(workflow.on.workflow_call.inputs).sort());
   }
   // The controller dispatches these keys for target lifecycles; GitHub rejects undeclared inputs.
@@ -207,8 +211,13 @@ test('target read access stays in the Reader-zone source job and never reaches c
   const runName = "SDLC ${{ inputs.target_id && format('{0}/{1}', inputs.target_id, inputs.job) || inputs.job }}";
   assert.equal(checks['run-name'], runName);
   assert.equal(compiled['run-name'], runName);
+  // Outside the source workflow, the reader key may appear only as the callers' named pass-through.
+  const passThrough = 'SDLC_READER_PRIVATE_KEY: ${{ secrets.SDLC_READER_PRIVATE_KEY }}';
   for (const name of ['ci.yml', 'sdlc-controller.yml', 'sdlc-checks.yml', 'sdlc-intake-receipt.yml', 'sdlc-agent.lock.yml']) {
-    assert.equal(/SDLC_READER_(PRIVATE_KEY|APP_ID|TOKEN)/.test(readFileSync(`.github/workflows/${name}`, 'utf8')), false, name);
+    const references = readFileSync(`.github/workflows/${name}`, 'utf8').split('\n')
+      .filter(line => /SDLC_READER_(PRIVATE_KEY|APP_ID|TOKEN)/.test(line) && !line.trimStart().startsWith('#'))
+      .map(line => line.trim());
+    assert.deepEqual(references, ['sdlc-checks.yml', 'sdlc-agent.lock.yml'].includes(name) ? [passThrough] : [], name);
   }
 
   // A skipped source ancestor must not skip this repository's own runs, and a failed one must stop target runs.

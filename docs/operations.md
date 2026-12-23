@@ -288,6 +288,15 @@ for a target job. Leave it empty until you register a target, but create it
 anyway: a job that references a missing environment creates one without the
 default-branch restriction.
 
+The agent and check workflows pass `SDLC_READER_PRIVATE_KEY` to the source
+workflow by name. GitHub gives a [called workflow](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)
+only the secrets its caller names, even one stored in the called job's
+environment, and an unnamed secret resolves to an empty string without an error.
+None of the callers' own jobs declares this environment, so the value resolves
+only inside the source job. The source workflow declares the secret as required,
+so GitHub rejects a caller that omits it instead of running the job with an empty
+key.
+
 ## 3. Protect Branches
 
 Every command below assumes these two values. For `Integration` bypass actors,

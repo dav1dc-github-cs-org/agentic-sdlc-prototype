@@ -30,6 +30,11 @@ on:
       target_name:
         required: true
         type: string
+    # GitHub gives a called workflow only the secrets its caller names, even one stored
+    # in this job's environment. Required rejects a caller that omits it.
+    secrets:
+      SDLC_READER_PRIVATE_KEY:
+        required: true
     outputs:
       integration_hash:
         value: ${{ jobs.source.outputs.integration_hash }}

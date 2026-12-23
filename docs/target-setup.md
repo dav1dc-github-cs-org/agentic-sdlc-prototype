@@ -337,6 +337,7 @@ level if no other target needs it. State already recorded under
 | `Allow <control>/.github/workflows/sdlc-intake-receipt.yml@*` | In the target's allowed actions, add that pattern or confirm an existing one covers it. |
 | `Repository variable SDLC_APP_ID is missing`, `Secret ... is missing`, or `Environment sdlc-reader ... is missing` | Finish [steps 1 and 2](operations.md#1-create-a-controller-app) of the operations guide. |
 | `The Reader App must be a separate App` | Create a separate [Reader App](operations.md#reader-app). |
+| `privateKey option is required` in a `source / source` job | Store `SDLC_READER_PRIVATE_KEY` in the `sdlc-reader` environment as described in [Reader App](operations.md#reader-app). If it is present, update this repository's workflows: earlier revisions did not pass the key to the source workflow. |
 | `Pin <sha> is not on the default branch` | Pick a commit on this repository's default branch, or pass `--receipt-ref default`. |
 | `The <name> App (<id>) is not installed on <owner>` | [Install the App](#2-install-the-apps) on the target's account. |
 | `installation <id> lacks <permission>` | Update the App's permissions, then accept the new permissions on the target's account. |
