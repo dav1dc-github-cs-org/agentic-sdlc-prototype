@@ -738,7 +738,10 @@ scan that target immediately, optionally with `issue` for one target issue.
 Receipts and target comment commands are otherwise read every 10 minutes.
 Receipts older than 24 hours are not accepted: after a longer controller outage,
 remove and reapply the label. Disabling a target freezes its lifecycles in place;
-re-enabling it resumes them.
+re-enabling it resumes them. A manual run whose `target` input names a disabled
+or unregistered target fails with
+`Target <id> is not an enabled registered target`; scheduled runs and manual
+runs without inputs skip disabled targets.
 
 ## Coding and Repair Evidence
 
