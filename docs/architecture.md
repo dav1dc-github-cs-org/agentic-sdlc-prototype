@@ -114,8 +114,9 @@ flowchart TD
 
 State and source changes are stored in separate Git branches. GitHub Issues
 provides the human interface, while Actions artifacts carry worker output.
-Copilot inference, npm advisories, and allowlisted documentation are external
-dependencies; unavailable services do not automatically waive a gate.
+Copilot inference, the source's npm registry, npm advisories, and allowlisted
+documentation are external dependencies; unavailable services do not
+automatically waive a gate.
 
 ### Key Decisions
 
@@ -127,7 +128,10 @@ dependencies; unavailable services do not automatically waive a gate.
   A separate baseline-maintenance draft requires an explicit maintainer command;
   neither PR is approved or merged by an agent.
 
-The hosted agent runtime uses sandbox containers. Local development and
+The hosted agent runtime uses sandbox containers. Before the sandbox starts, the
+agent job installs the source's locked dependencies with lifecycle scripts
+disabled, so agents can run the source's checks without registry access; see
+[Trust Boundaries and Scope](#trust-boundaries-and-scope). Local development and
 documentation rendering do not require Docker. Deterministic check jobs are
 separate Actions jobs, not additional Copilot agents.
 
@@ -437,6 +441,9 @@ sequenceDiagram
     opt Registered target job with a bundle
     HwWorker->>HwArtifacts: Download the source bundle and manifest
     HwWorker->>HwWorker: Verify job binding and digest, then restore commits offline
+    end
+    opt Agent workflow
+    HwWorker->>HwWorker: Install locked source dependencies with scripts disabled, outside the firewall
     end
   HwWorker->>HwState: Read registered lifecycle using read-only access
   HwState-->>HwWorker: Registered job, proposed or approved plan, tasks and evidence
@@ -1474,6 +1481,8 @@ against its size and SHA-256 digest, then restore the commit they need into
 `source/` or `baseline/`. The restored repository's `origin` is the local bundle.
 gh-aw always checks out `source/` for the agent job, so a target agent run checks
 out the control revision first and the restore replaces it before preparation.
+Between the restore and preparation, the agent job installs the target's locked
+dependencies; see [Trust Boundaries and Scope](#trust-boundaries-and-scope).
 gh-aw's credential setup then re-points `origin` at this repository, so a
 pre-agent step restores the bundle URL before the agent starts.
 
@@ -1502,6 +1511,17 @@ controller's repository publishing authority. The CodeQL job has scoped
 `security-events: write`, but no App token and no candidate build.
 Candidate tests run in separate jobs without either App credential.
 
+Before the agent starts, the agent job installs the dependencies of `source/`
+with `npm ci --ignore-scripts`. The step runs on the runner, outside the agent
+firewall, with no secret, token, or expression input. It runs before any
+checkpoint is restored, so npm reads only the registered commit's manifests,
+lockfile, and `.npmrc`, which are all protected paths. No package code runs.
+The step also lists `/node_modules/` in the source repository's local Git
+exclude file, so installed files never enter a worker result, even when the
+source does not ignore them. Inside the firewall, the agent can run the
+source's checks with those packages but cannot reach a registry, so it cannot
+add or replace a package.
+
 Anyone who can read this repository can read target content mirrored here,
 including issue text, plans, logs, bundles, and other artifacts. The controller
 refuses a target whose identity drifted or that is less visible than this
@@ -1517,7 +1537,9 @@ File policy is enforced outside the model: only coding, testing, and documentati
 may return feature edits in `report.changes`. Testing is limited to
 `policy.testPaths`; documentation is limited to `policy.docsPaths`. Protected automation paths,
 baseline tests, unsafe paths, case-colliding path segments, symlinks, binary
-data, oversized changes, and conflicting branch history are rejected. Maintenance
+data, oversized changes, and conflicting branch history are rejected. Protected
+paths include every `package.json`, `package-lock.json`, `npm-shrinkwrap.json`,
+and `.npmrc`, because install steps outside the agent sandbox read them. Maintenance
 uses the separate `maintenanceChanges` proposal field, not feature-edit authority;
 its draft PR requires an explicit writer command. Worker role instructions provide
 behavioral guidance; merely reading a role profile does not create a separate

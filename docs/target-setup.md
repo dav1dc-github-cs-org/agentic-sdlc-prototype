@@ -127,8 +127,10 @@ control plane for a target with a narrower audience. See
 
 Review [Target Requirements](operations.md#target-requirements): the target
 must use the supported Node.js and TypeScript stack and fit this repository's
-policy, the source bundle must stay under 256 MiB, and CodeQL licensing must
-cover scanning it here. Then review the target's own workflows against
+policy, every locked package must download from GitHub-hosted runners without
+credentials, `.gitignore` must ignore the output of the target's checks, the
+source bundle must stay under 256 MiB, and CodeQL licensing must cover scanning
+it here. Then review the target's own workflows against
 [Target CI](operations.md#target-ci), because pipeline pushes and pull requests
 trigger them.
 

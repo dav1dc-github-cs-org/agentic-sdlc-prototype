@@ -175,6 +175,7 @@ test('publisher rejects traversal, protected configuration, and case collisions'
   for (const path of ['../escape', '/tmp/escape', 'foo/../bar', '.git/config', 'foo/.GIT/config',
     '.github/workflows/ci.yml', '.GitHub/workflows/ci.yml', 'src/controller.ts',
     '.npmrc', 'nested/.npmrc', 'package.json', 'nested/package.json', 'package-lock.json',
+    'npm-shrinkwrap.json', 'nested/npm-shrinkwrap.json',
     'AGENTS.md', 'src/AGENTS.md', 'file\\name', 'file\nname']) {
     assert.throws(() => validateChanges([{ path, content: 'unsafe' }], 'code', policy), Error, path);
   }

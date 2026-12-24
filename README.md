@@ -193,7 +193,10 @@ for commands, bounds, deployment, and retained-work recovery.
 ## Local Development
 
 Use Node.js 24.8 or newer and npm. Docker is not required locally. The hosted
-Agentic Workflow uses GitHub's sandboxing on Actions runners.
+Agentic Workflow uses GitHub's sandboxing on Actions runners. Before the sandbox
+starts, the agent job installs the source's locked dependencies with lifecycle
+scripts disabled, so agents can run the source's checks but cannot reach a
+package registry.
 
 ```sh
 npm ci --ignore-scripts
@@ -257,9 +260,12 @@ and the controller authenticates that receipt with a token scoped to the
 target's repository ID. Commands are comments on the target issue. Workers run
 here: a separate `sdlc-reader` job uses a read-only Reader App to fetch the
 target's registered commits without executing them, and hands agent and check
-jobs a digest-bound Git bundle that they restore offline. Neither App credential
-reaches candidate code. The controller publishes the feature branch, final PR,
-and completion check in the target. Anyone who can read this repository can read
+jobs a digest-bound Git bundle that they restore offline. Agent and test jobs
+then install the target's locked dependencies with lifecycle scripts disabled,
+so every locked package must download from GitHub-hosted runners without
+credentials. Neither App credential reaches candidate code. The controller
+publishes the feature branch, final PR, and completion check in the target.
+Anyone who can read this repository can read
 mirrored target content, so register only targets in the same trust domain; a
 target must also have exactly this repository's visibility. See
 [Registered Targets](docs/operations.md#registered-targets), and register a target

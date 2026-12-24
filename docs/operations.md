@@ -274,7 +274,10 @@ Requests set to read, following the
 [Copilot engine authentication guide](https://github.github.io/gh-aw/engines/copilot/).
 Read-only repository access uses the workflow token in either mode.
 
-The generated workflow uses sandbox containers on GitHub-hosted runners. Docker
+The generated workflow uses sandbox containers on GitHub-hosted runners. Before
+the sandbox starts, a step installs the source's locked dependencies with
+`npm ci --ignore-scripts`, outside the agent firewall, so the agent can run the
+source's checks; the agent itself still cannot reach a package registry. Docker
 is not a local development requirement. Do not run untrusted candidate tests
 on a persistent runner with organization credentials or access to production.
 
@@ -666,7 +669,9 @@ manifest. It runs only this repository's code, installed with
 
 Agent and check jobs download that artifact, verify the manifest against their
 registered job and the bundle's SHA-256 digest, and restore the registered
-commits offline. They receive neither App credential. The restored repository's
+commits offline. They receive neither App credential. The agent and test jobs
+then install the target's locked dependencies with `npm ci --ignore-scripts`;
+see [Target Requirements](#target-requirements). The restored repository's
 `origin` is the local bundle, and an agent's GitHub tools address this
 repository, so agents see the target issue only through lifecycle state.
 
@@ -675,6 +680,15 @@ repository, so agents see the target issue only through lifecycle state.
 - **Stack:** deterministic checks are the same as here: an npm lockfile,
   `npm ci` and `npm audit`, TypeScript, Node's test runner with c8 coverage, and
   CodeQL for JavaScript and TypeScript. Other stacks are blocked, not waived.
+- **Registry:** every package in the target's lockfile must download from
+  GitHub-hosted runners without credentials. The agent and test jobs install
+  the target's dependencies there, and no job passes a registry token. The
+  agent firewall still blocks the registry while the agent runs, so the agent
+  can run the target's checks but cannot add a package.
+- **Ignored output:** the target's `.gitignore` must ignore the output of its
+  checks, such as `coverage/` and build directories. Agents run those checks,
+  and the worker treats every untracked file that Git does not ignore as a
+  proposed change. The agent job excludes `node_modules/` itself.
 - **Policy:** this repository's [policy](../.github/sdlc/policy.json) applies to
   every target, including source, test, docs, and protected path patterns,
   thresholds, and budgets. Lay the target out to match, or use a separate
@@ -1063,7 +1077,12 @@ choice follows the normal amendment path; before the first plan approval, use
 maintainer to supply the required tooling, permission, or protected-path access.
 It is never reclassified as a baseline defect based on its paths and never
 enables the maintenance worker. After the prerequisite is available, explicitly
-amend or revise the plan to restart affected work.
+amend or revise the plan to restart affected work. When the gap is a package
+that the agent could not install or a check that it could not run, first open
+the agent run and confirm that the `Install source dependencies without
+lifecycle scripts` step passed. The agent cannot install packages itself, so a
+fix belongs in the source's protected manifests or in the registry access
+described in [Target Requirements](#target-requirements).
 
 ### Scoped Amendments
 

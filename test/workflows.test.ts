@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { costSchema, resolvePolicy } from '../src/contracts.ts';
+import { costSchema, policySchema, resolvePolicy } from '../src/contracts.ts';
 import { bundleFile } from '../src/source.ts';
+import { collectChanges } from '../src/worker.ts';
 
 const read = (name: string) => parse(readFileSync(`.github/workflows/${name}`, 'utf8'));
 
@@ -270,12 +271,51 @@ test('target read access stays in the Reader-zone source job and never reaches c
   assert.equal(agentSteps[origin]!.run,
     `git -C source remote set-url origin "$GITHUB_WORKSPACE/${download!.with!.path}/${bundleFile}"`);
   assert.ok(!agentSteps.slice(origin + 1, execution).some(step => step.name === 'Configure Git credentials'));
+  // The agent firewall admits only allow-listed registries, so both modes install source dependencies before it
+  // starts and before prepare restores checkpoints, without secrets or lifecycle scripts.
+  const install = agentSteps.findIndex(step => step.name === 'Install source dependencies without lifecycle scripts');
+  assert.ok(agentRestore < install && install < prepareStep && prepareStep < execution);
+  assert.equal(agentSteps[install]!.if, undefined);
+  assert.equal(agentSteps[install]!.env, undefined);
+  assert.equal(agentSteps[install]!.run!.includes('${{'), false);
+  assert.equal(agentSteps[install]!.run!.trim().split('\n').at(-1), 'npm ci --ignore-scripts --prefix source');
   for (const env of [checks.jobs.prepare.steps.find((step: { id?: string }) => step.id === 'context').env, agentSteps[prepareStep]!.env!]) {
     assert.equal(env.SDLC_TARGET_ID, '${{ inputs.target_id }}');
     assert.equal(env.SDLC_TARGET_OWNER, '${{ inputs.target_owner }}');
     assert.equal(env.SDLC_TARGET_NAME, '${{ inputs.target_name }}');
   }
   assert.equal(agent.checkout[1].ref, "${{ inputs.target_id == '' && inputs.source_sha || github.sha }}");
+});
+
+test('agent dependency install stays out of the collected worker result', () => {
+  const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
+  const step = (read('sdlc-agent.lock.yml').jobs.agent.steps as { name?: string; run?: string }[])
+    .find(item => item.name === 'Install source dependencies without lifecycle scripts')!;
+  const workspace = mkdtempSync(join(tmpdir(), 'sdlc-install-'));
+  try {
+    const source = join(workspace, 'source');
+    const bin = join(workspace, 'bin');
+    mkdirSync(source);
+    mkdirSync(bin);
+    const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+    git('init', '--quiet');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'commit.gpgsign', 'false');
+    writeFileSync(join(source, 'package.json'), '{}\n');
+    git('add', '.');
+    git('commit', '--quiet', '-m', 'fixture');
+    const sha = git('rev-parse', 'HEAD');
+    // Stands in for npm: accepts only the scripted install and leaves an untracked dependency tree, with no .gitignore.
+    writeFileSync(join(bin, 'npm'), '#!/bin/sh\n[ "$*" = "ci --ignore-scripts --prefix source" ] || exit 64\n' +
+      'mkdir -p source/node_modules/dependency && echo "module.exports = 1;" > source/node_modules/dependency/index.js\n',
+    { mode: 0o755 });
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run!],
+      { cwd: workspace, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    assert.equal(result.status, 0, result.stderr);
+    writeFileSync(join(source, 'feature.ts'), 'export const feature = 1;\n');
+    assert.deepEqual(collectChanges(source, sha, 'code', policy), [{ path: 'feature.ts', content: 'export const feature = 1;\n' }]);
+  } finally { rmSync(workspace, { recursive: true, force: true }); }
 });
 
 test('cost accounting stays bound to the compiler and policy it measures', () => {
