@@ -28,6 +28,8 @@ export function isRepairableSourcePath(path: string, policy: Policy): boolean {
   return path.length <= 240 && isSafePath(path) && !isTestPath(path, policy) && !isProtectedPath(path, policy);
 }
 
+export interface BaselineCoverage { lines: number; branches: number; sha: string }
+
 export interface Capabilities {
   stage: Stage;
   canProposeChanges: boolean;
@@ -37,14 +39,19 @@ export interface Capabilities {
   docsPaths: string[];
   maxFiles: number;
   maxChangeBytes: number;
+  // The trusted test gate. The baseline is present only while it describes the current base under the trusted harness.
+  coverage: { sourcePaths: string[]; minimum: { lines: number; branches: number }; maxDrop: number; baseline?: BaselineCoverage };
 }
 
-export function describeCapabilities(stage: Stage, policy: Policy, baselineTests: readonly string[]): Capabilities {
+export function describeCapabilities(stage: Stage, policy: Policy, baselineTests: readonly string[],
+  baselineCoverage?: BaselineCoverage): Capabilities {
   return {
     stage, canProposeChanges: ['code', 'test', 'document'].includes(stage),
     protectedPaths: [...new Set(['.github/**', '.sdlc*', '**/AGENTS.md', ...policy.protectedPaths])],
     immutableTests: [...new Set(baselineTests)].sort(), testPaths: policy.testPaths, docsPaths: policy.docsPaths,
     maxFiles: policy.maxFiles, maxChangeBytes: policy.maxChangeBytes,
+    coverage: { sourcePaths: policy.sourcePaths, minimum: { lines: policy.coverage.lines, branches: policy.coverage.branches },
+      maxDrop: policy.coverage.maxDrop, ...(baselineCoverage ? { baseline: { ...baselineCoverage } } : {}) },
   };
 }
 

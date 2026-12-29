@@ -5,7 +5,7 @@ import { advanceDependency, dependencyPlan, selectedDependencies, validateDepend
 import { activateVendorRepair, beginAmendment, decideAmendment, enterPreflight, previousPlanVersion, resolveTaskRecoveries, retainCompletedTasks, routeRecovery,
   validateMaintenance, validateRequirementCoverage } from './recovery.ts';
 import {
-  acceptDelegatedDecision, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
+  acceptDelegatedDecision, adoptControlRevision, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
   nextPublicationPhase, nextTask, observeCost, recordChange,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost, type Stage,
   type TargetRef, type Task,
@@ -229,7 +229,7 @@ export class Controller {
           // No work exists yet, so the approved plan starts from the revision it is approved against.
           state.baseSha = baseline.sha;
           state.headSha = baseline.sha;
-          state.controlSha = controlRevision(baseline);
+          adoptControlRevision(state, controlRevision(baseline));
           state.phase = 'decomposing';
           if (moved && this.policy.preflight) enterPreflight(state, 'baseline', 'decomposing');
           else activateVendorRepair(state);
@@ -331,7 +331,7 @@ export class Controller {
     if (controlRevision(current) !== state.controlSha) {
       // No job is registered here, so adopting the head cannot invalidate a pending result, and
       // workflow_dispatch only ever runs at the head: a stale pin would silently skip every worker.
-      state.controlSha = controlRevision(current);
+      adoptControlRevision(state, controlRevision(current));
       await this.platform.save(record);
     }
     if (state.retryAt && this.clock().getTime() < Date.parse(state.retryAt)) {
@@ -455,6 +455,9 @@ export class Controller {
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
       validateChanges(report.changes, job.stage, this.policy);
       if (report.integrationHash && job.stage !== 'integrate') throw new Error('Only registered integration jobs may return an integration hash');
+      if (report.baselineCoverage && job.purpose !== 'baseline_preflight') {
+        throw new Error('Only a registered baseline preflight may report baseline coverage');
+      }
       if (job.stage === 'integrate' && report.outcome === 'pass' && report.integrationHash !== await this.platform.integration(state)) {
         throw new Error('Integration result does not match the approved source and baseline');
       }
@@ -507,6 +510,10 @@ export class Controller {
       const preflight = state.preflight;
       recordUsageResult(state, job, report.outcome, state.headSha);
       resolveTaskRecoveries(state, job);
+      // The check measured the probed baseline under the job's trusted revision; a run without numbers keeps older ones.
+      if (preflight.kind === 'baseline' && report.baselineCoverage) {
+        state.baselineCoverage = { ...report.baselineCoverage, baseSha: preflight.sourceSha, controlSha: job.controlSha };
+      }
       state.job = undefined;
       state.failures = 0;
       state.error = undefined;

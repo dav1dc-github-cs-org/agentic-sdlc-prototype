@@ -320,6 +320,25 @@ install script, report a `capability_gap`. Before you collect your result,
 delete output from your checks that Git does not ignore, such as a coverage
 report.
 
+For research, coding, and testing, know the coverage gate. The validate stage
+measures coverage with the trusted c8 configuration in `control/`, not with the
+scripts of `source/`, over the files that `policy.sourcePaths` selects.
+Candidate coverage must meet `policy.coverage.lines` and
+`policy.coverage.branches`, and it must not drop more than
+`policy.coverage.maxDrop` points below the baseline. `capabilities.coverage`
+gives these rules. Its `baseline` gives the measured numbers for the current
+base commit when a trusted job measured them; the gate measures again and does
+not use these numbers. The source's own scripts can use weaker thresholds, so a
+passing `npm run verify` does not prove that the gate passes. Remove a branch
+that no input can reach. When the type checker needs a fallback for an index
+that is in range, use a form with no runtime branch. Otherwise, add a test that
+reaches each new branch. Do not add coverage-ignore hints such as
+`/* c8 ignore next */`, and do not change the lines that an existing hint hides:
+the gate rejects a hint that hides a line that the baseline does not hide.
+Research states this rule in the plan's verification approach. A test job that
+finds a new branch that no test can reach reports `changes_requested` with a
+`candidate_defect` blocker that names the file and the line.
+
 For coding, implement only the task matching `job.taskId`, or address
 `job.feedback` when the task ID is null. Do not expand the approved plan. Inspect
 dependency task results and follow the existing source conventions. Run focused

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Controller, RetryablePlatformError, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
 import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type Intake, type Report } from '../src/contracts.ts';
-import { createLifecycle, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
+import { adoptControlRevision, createLifecycle, currentBaselineCoverage, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import { fileDigest } from '../src/dependencies.ts';
 
 const policy = { ...policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8'))), preflight: false };
@@ -1961,6 +1961,65 @@ test('foreign amendments bind both the target baseline and the control revision'
   platform.reply('/sdlc approve-amendment v2', 'maintainer');
   await controller.tick(123);
   assert.equal(platform.stored!.state.job!.stage, 'integrate');
+});
+
+test('baseline coverage comes only from a baseline preflight and follows only an unchanged base and harness', async () => {
+  const platform = new ForeignPlatform();
+  const controller = new Controller(platform, { ...policy, preflight: true });
+  await controller.tick(123, intake(platform));
+  const numbers = { lines: 97.5, branches: 90 };
+  platform.finish({ baselineCoverage: numbers });
+  await controller.tick(123);
+  let state = platform.stored!.state;
+  assert.equal(state.job!.stage, 'research');
+  assert.deepEqual(state.baselineCoverage, { ...numbers, baseSha, controlSha: platform.controlHead });
+  assert.deepEqual(currentBaselineCoverage(state), { ...numbers, sha: baseSha });
+
+  // Any other job that reports numbers is rejected, and the measured numbers stay.
+  platform.finish({ plan: 'Implement the feature.', baselineCoverage: { lines: 1, branches: 1 } });
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.error, 'Worker output rejected: Only a registered baseline preflight may report baseline coverage');
+  assert.deepEqual(state.baselineCoverage, { ...numbers, baseSha, controlSha: platform.controlHead });
+
+  // A control revision without protected-path changes keeps the numbers: at approval and between jobs.
+  platform.finish({ plan: 'Implement the feature.' });
+  await controller.tick(123);
+  platform.controlHead = 'd'.repeat(40);
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.controlSha, 'd'.repeat(40));
+  assert.deepEqual(currentBaselineCoverage(state), { ...numbers, sha: baseSha });
+  platform.controlHead = 'e'.repeat(40);
+  platform.finish({ tasks: [{ id: 'first', title: 'First task', description: 'Independent', acceptance: ['Works'], dependsOn: [] }] });
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.job!.controlSha, 'e'.repeat(40));
+  assert.deepEqual(currentBaselineCoverage(state, state.job!.controlSha), { ...numbers, sha: baseSha });
+
+  // A protected-path change or a new base makes them stale until a baseline preflight measures again.
+  platform.controlHead = 'b'.repeat(40);
+  platform.trustedChange = true;
+  platform.reply('/sdlc amend Adopt the updated control policy.', 'maintainer');
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.controlSha, 'b'.repeat(40));
+  assert.equal(currentBaselineCoverage(state), undefined);
+  assert.equal(currentBaselineCoverage({ ...state, controlSha: 'e'.repeat(40), baseSha: 'f'.repeat(40) }), undefined);
+  // A later adoption does not revive numbers that an older harness measured.
+  const adopted = structuredClone(state);
+  adoptControlRevision(adopted, 'c'.repeat(40));
+  assert.equal(adopted.controlSha, 'c'.repeat(40));
+  assert.equal(currentBaselineCoverage(adopted), undefined);
+  platform.reply('/sdlc revise Start again on the current baseline.', 'maintainer');
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.job!.purpose, 'baseline_preflight');
+  assert.equal(currentBaselineCoverage(state), undefined);
+  platform.finish({ baselineCoverage: { lines: 95, branches: 85 } });
+  await controller.tick(123);
+  assert.deepEqual(currentBaselineCoverage(platform.stored!.state), { lines: 95, branches: 85, sha: baseSha });
 });
 
 test('untrusted worker output cannot publish policy changes or skip stages', async () => {

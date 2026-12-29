@@ -689,6 +689,13 @@ repository, so agents see the target issue only through lifecycle state.
   checks, such as `coverage/` and build directories. Agents run those checks,
   and the worker treats every untracked file that Git does not ignore as a
   proposed change. The agent job excludes `node_modules/` itself.
+- **Coverage gate:** `validate` measures coverage with this repository's trusted
+  c8 configuration, [coverage.json](../.github/sdlc/coverage.json), over the
+  files that `policy.sourcePaths` selects. It does not use the target's scripts
+  or c8 options, so a target `npm run verify` with weaker thresholds can pass
+  while the gate fails. A coverage-ignore hint, such as `/* c8 ignore next */`,
+  that hides a line that the baseline does not hide fails the gate. Hints that
+  are already on the target's default branch stay allowed.
 - **Policy:** this repository's [policy](../.github/sdlc/policy.json) applies to
   every target, including source, test, docs, and protected path patterns,
   thresholds, and budgets. Lay the target out to match, or use a separate
@@ -810,6 +817,30 @@ This is guidance for test design and honest reporting. The report schema does
 not independently prove the coverage map is complete. Test-only permissions,
 immutable baseline tests, deterministic validation, and coverage gates remain
 unchanged.
+
+The shared worker instructions tell research, coding, and testing the coverage
+gate. The trusted c8 configuration measures the files that `policy.sourcePaths`
+selects. Candidate coverage must meet `policy.coverage.lines` and
+`policy.coverage.branches` and must not drop more than `policy.coverage.maxDrop`
+points below the baseline. A passing `npm run verify` in the source does not
+prove that the gate passes. Agents remove a branch that no input can reach or
+add a test that reaches it, and they do not add coverage-ignore hints. A test
+job that finds a new branch that no test can reach reports
+`changes_requested` with a `candidate_defect` that names the file and line, so
+a coding repair runs before `validate`.
+
+`capabilities.coverage` in `.sdlc-context.json` gives these rules. Its
+`baseline` gives the line and branch percentages of the current base commit
+when a baseline preflight measured them under the current trusted harness. The
+optional `coverage` job of that preflight runs the baseline suite without
+credentials. The numbers are context for agents, never gate evidence: the
+`validate` stage measures both suites again. They are absent when
+`policy.preflight` is off and until a baseline preflight passes. The
+controller keeps them when it adopts a trusted revision that changes no
+protected path, at approval or between jobs. A new base commit, such as after
+an amendment integration, and the new trusted revision of `/sdlc amend` remove
+them. Intake, approval against a moved base, and `/sdlc revise` run a baseline
+preflight that measures them again.
 
 ## Documentation Edits
 
@@ -952,6 +983,14 @@ cannot start a second lifecycle. The first scan after deployment writes the
 field once for each finished record; no counters, approvals, or costs change.
 Older strict version-2 readers reject the field, so drain older runs before
 deployment and retain `quiescent` support in any rollback.
+
+Baseline coverage adds optional `baselineCoverage` to version 2: the line and
+branch percentages of the last baseline preflight that measured them, with the
+measured `baseSha` and the trusted `controlSha`. Records without it load
+unchanged, and agents get no baseline numbers until the next baseline preflight
+passes; the numbers are never backfilled. Older strict readers reject the
+field, so drain older runs, deploy the controller, worker, and checks workflow
+together, and retain the field in any rollback.
 
 For an existing installation:
 
@@ -1156,7 +1195,9 @@ preflight, old passing evidence, and a successful integration are not substitute
 ### Dependency Preflight
 
 `policy.preflight` is enabled in this repository. New intake and full revisions
-scan the current baseline before research. Newly declared vendored dependencies
+scan the current baseline before research. A baseline preflight also measures
+the baseline's coverage for agents; see
+[Test Design and Coverage](#test-design-and-coverage). Newly declared vendored dependencies
 are staged in disposable scanner workspaces before feature implementation.
 Only exact public npm package versions and `package/` archive members are
 supported. Each file has an approved path, SHA-256 and runtime/types/license
@@ -1314,35 +1355,41 @@ receipt never clears an earlier incomplete-history warning. Turning
 
 ### Blocked Validation Repairs
 
-The `validate` stage runs the baseline suite first and then the candidate
-suite. The trusted test validator classifies only a candidate failure that it
-can prove: TypeScript errors, failing tests, or coverage below the policy
+The `validate` stage first compares coverage-ignore hints, before any code
+runs. It then runs the baseline suite and then the candidate suite. The
+trusted test validator classifies only a candidate failure that it can prove: a
+new hidden line, TypeScript errors, failing tests, or coverage below the policy
 minimum or below the baseline. It reports the failure as a `candidate_defect`
 with `tests` diagnostics. The controller then requests a targeted coding repair
 within the repair and attempt budgets. A repair makes a new candidate commit, so
 every gate runs again.
 
 1. Read the recovery comment. Its "Test diagnostics (untrusted check data)"
-  section names the type errors, the failing tests with their locations and
-  first error lines, or the files with uncovered lines and branches and the
-  baseline and candidate percentages. Coverage gaps that the candidate added
-  come first.
-2. A diagnostic sets `path` only when a coding repair may change that file.
+  section names the new hidden lines, the type errors, the failing tests with
+  their locations and first error lines, or the files with uncovered lines and
+  branches and the baseline and candidate percentages. Coverage gaps that the
+  candidate added come first.
+2. A `coverage.ignore` diagnostic lists the lines that a candidate hint hides
+  and the baseline does not hide. These include a new hint, a moved hint, a
+  copy of hidden code, and new code in an existing `ignore start` range. Remove the new hints, then add
+  tests that run the code or remove code that cannot run. Leave the baseline's
+  hints and the lines that they hide unchanged; they can move with their code.
+3. A diagnostic sets `path` only when a coding repair may change that file.
   Protected files and test files appear only in the message text. Thus a
   failing immutable test asks for a source repair, never for baseline
   maintenance.
-3. If the section is missing, inspect the linked run's validator step and the
+4. If the section is missing, inspect the linked run's validator step and the
   `sdlc-coverage` artifact. It keeps the `lcov.info` and `tests.tap` reports of
   both suites.
-4. A baseline failure, a timeout, a signal, or output that the validator cannot
+5. A baseline failure, a timeout, a signal, or output that the validator cannot
   parse has no structured cause. The check reports `incomplete_work`, which
   reruns the same input once and then blocks. Repair the baseline or the
   environment through a reviewed change, then continue as in
   [Blocked Scan Repairs](#blocked-scan-repairs).
-5. The tests job runs candidate code, which can write that job's outputs. The
+6. The tests job runs candidate code, which can write that job's outputs. The
   result job accepts a test blocker only when the tests job failed, and only
   for a repository-wide `candidate_defect` whose diagnostics all come from
   `tests` and whose paths a coding repair may change. Other output falls back to
   the generic failed-check blocker.
-6. Repair the code or add tests. Do not lower thresholds, change the coverage
-  policy, or remove existing tests.
+7. Repair the code or add tests. Do not lower thresholds, change the coverage
+  policy, add coverage-ignore hints, or remove existing tests.

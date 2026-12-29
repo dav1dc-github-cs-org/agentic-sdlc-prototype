@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { costSchema, lifecycleSchema, migrateLifecycle, parseIntakeEvent, planPolicySchema, policySchema, reportSchema, resolvePolicy } from '../src/contracts.ts';
+import { costSchema, lifecycleSchema, migrateLifecycle, parseIntakeEvent, planPolicySchema, policySchema, reportSchema, resolvePolicy,
+  workerReportSchema } from '../src/contracts.ts';
 import { assessChanges, describeCapabilities, mergeSnapshots, validateChanges } from '../src/changes.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { createLifecycle } from '../src/lifecycle.ts';
@@ -41,6 +42,18 @@ test('state and worker contracts reject unexpected authority fields', () => {
   assert.throws(() => reportSchema.parse({ jobId: '123-1', inputSha: 'main', outcome: 'pass', summary: 'Done' }));
   assert.throws(() => reportSchema.parse({ jobId: '123-1', inputSha: 'a'.repeat(40),
     outcome: 'pass', summary: 'Done', approved: true }));
+  // Only the deterministic check result carries baseline numbers, and only with a pass; an agent report cannot.
+  const passed = { jobId: '123-1', inputSha: 'a'.repeat(40), outcome: 'pass', summary: 'Done', changes: [],
+    baselineCoverage: { lines: 97.5, branches: 90 } };
+  assert.deepEqual(reportSchema.parse(passed), passed);
+  assert.throws(() => reportSchema.parse({ ...passed, outcome: 'changes_requested' }), /requires a passing check result/);
+  for (const baselineCoverage of [{ lines: 101, branches: 90 }, { lines: 97.5 }, { ...passed.baselineCoverage, sha: 'a'.repeat(40) }]) {
+    assert.throws(() => reportSchema.parse({ ...passed, baselineCoverage }));
+  }
+  assert.throws(() => workerReportSchema.parse({ outcome: 'pass', summary: 'Done', baselineCoverage: passed.baselineCoverage }));
+  const measured = { ...state, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha, controlSha: state.controlSha } };
+  assert.deepEqual(lifecycleSchema.parse(measured), measured);
+  assert.throws(() => lifecycleSchema.parse({ ...measured, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha } }));
 });
 
 test('structured recovery blockers preserve diagnostics without granting authority', () => {
@@ -155,6 +168,7 @@ test('migration rejects malformed costs, unknown versions, and unexpected author
     { ...state, spend: { ...state.spend, credits: NaN } },
     { ...state, spend: { ...state.spend, runnerMs: -1 } },
     { ...legacy, quiescent: true },
+    { ...legacy, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha, controlSha: state.controlSha } },
     { ...state, quiescent: false },
   ]) assert.throws(() => migrateLifecycle(input));
   assert.throws(() => lifecycleSchema.parse(legacy));

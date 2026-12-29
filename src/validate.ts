@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, globSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { appendFileSync, existsSync, globSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { isRepairableSourcePath, isSafePath } from './changes.ts';
@@ -347,6 +347,87 @@ function coverageFailure(failures: CoverageFailure[], candidate: string, baselin
       'Keep the coverage policy and thresholds unchanged']);
 }
 
+// Mirrors Source._parseIgnore of v8-to-istanbul 9.3.0, which c8 uses: `[c|v]8` is its own character class.
+function ignoreToken(line: string): { count?: number; start?: boolean } | undefined {
+  const next = /^\W*\/\* (?:[cv]8|node:coverage) ignore next (?<count>[0-9]+)/.exec(line);
+  if (next) return { count: Number(next.groups!.count) };
+  if (/^\W*\/\* (?:[cv]8|node:coverage) ignore next/.test(line)) return { count: 1 };
+  if (/\/\* (?:[cv]8|node:coverage) ignore next/.test(line)) return { count: 0 };
+  const range = /\/\* [c|v]8 ignore (start|stop)/.exec(line) ?? /\/\* node:coverage (disable|enable)/.exec(line);
+  return range ? { start: ['start', 'disable'].includes(range[1]!) } : undefined;
+}
+
+// Mirrors Source._buildLines: the trimmed text of each line that a coverage-ignore hint hides, by line number.
+export function hiddenLines(content: string): Map<number, string> {
+  const hidden = new Map<number, string>();
+  let remaining = 0;
+  let all = false;
+  for (const [index, line] of content.split(/(?<=\r?\n)/u).entries()) {
+    let ignored = remaining > 0 || all;
+    if (remaining > 0) remaining -= 1;
+    const token = ignoreToken(line);
+    if (token) {
+      ignored = true;
+      if (token.count !== undefined) remaining = token.count;
+      if (token.start !== undefined) [all, remaining] = [token.start, 0];
+    }
+    if (ignored) hidden.set(index + 1, line.trim());
+  }
+  return hidden;
+}
+
+// c8 selects sources with minimatch and dot: true, but Node's matcher skips path segments that start with a dot.
+const undot = (value: string) => value.split('/').map(part => part.startsWith('.') ? `\u{E000}${part.slice(1)}` : part).join('/');
+
+// test-exclude 8, which c8 uses, also lets each include pattern match the contents of a directory with its name, and
+// c8 reads a symbolic link to a file. The walk reads every such file: a superset of the files that c8 can measure.
+function measuredSources(checkout: string, policy: Policy): string[] {
+  const patterns = policy.sourcePaths.flatMap(pattern => [pattern, `${pattern.replace(/\/$/, '')}/**`]).map(undot);
+  const files: string[] = [];
+  const visit = (directory: string) => {
+    for (const entry of readdirSync(join(checkout, directory), { withFileTypes: true })) {
+      const path = directory ? `${directory}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (!['.git', 'node_modules'].includes(entry.name)) visit(path);
+        continue;
+      }
+      let file = entry.isFile();
+      if (entry.isSymbolicLink()) try { file = statSync(join(checkout, path)).isFile(); } catch { /* A broken link has no source. */ }
+      if (file && patterns.some(pattern => posix.matchesGlob(undot(path), pattern))) files.push(path);
+      if (files.length > 10_000) throw new Error('Source-file limit exceeded');
+    }
+  };
+  visit('');
+  return files.sort();
+}
+
+// A static check before any code runs, so candidate code cannot change the files that it reads. A line that the
+// baseline hides stays allowed while its text is unchanged; any other hidden line hides candidate code from the gate.
+export function validateHiddenLines(candidate: string, baseline: string, policy: Policy): void {
+  const diagnostics: Diagnostic[] = [];
+  for (const path of measuredSources(candidate, policy)) {
+    const hidden = hiddenLines(readFileSync(join(candidate, path), 'utf8'));
+    if (!hidden.size) continue;
+    const allowed = new Map<string, number>();
+    try {
+      for (const text of hiddenLines(readFileSync(join(baseline, path), 'utf8')).values()) allowed.set(text, (allowed.get(text) ?? 0) + 1);
+    } catch { /* A file that the baseline lacks hides no allowed line. */ }
+    const added = [...hidden].filter(([, text]) => {
+      const available = allowed.get(text) ?? 0;
+      allowed.set(text, available - 1);
+      return available < 1;
+    }).map(([line]) => line);
+    if (!added.length) continue;
+    diagnostics.push({ tool: 'tests', ruleId: 'coverage.ignore', ...(isRepairableSourcePath(path, policy) ? { path, line: added[0]! } : {}),
+      message: clean(`A coverage-ignore hint hides ${count(added.length, 'line')} of ${path} that the baseline does not hide: ` +
+        `lines ${ranges(added)}`, 1000) });
+  }
+  if (diagnostics.length) throw checkFailure(`Coverage-ignore hints hide candidate lines in ${count(diagnostics.length, 'file')}`,
+    diagnostics, diagnostics.length, 'A coverage-ignore hint must not hide a line that the baseline does not hide',
+    ['Remove the new coverage-ignore hints, then add tests that run the code or remove code that cannot run',
+      'Keep the existing hints and the lines that they hide unchanged']);
+}
+
 export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false): Coverage {
   const files = globSync(policy.testPaths, { cwd: checkout }).sort();
   if (!files.length || files.length > 1000) throw new Error('No tests discovered or test-file limit exceeded');
@@ -386,6 +467,7 @@ export function runTestSuite(checkout: string, policy: Policy, reports: string, 
 
 // Candidate code runs in this job and can write its outputs, so the check result accepts only the narrow repair shape.
 export function validateTests(candidate: string, baseline: string, policy: Policy, reports: string): Coverage {
+  validateHiddenLines(candidate, baseline, policy);
   let before: Coverage;
   try {
     before = runTestSuite(baseline, policy, join(reports, 'baseline'));
@@ -422,6 +504,13 @@ if (import.meta.main) {
       const after = validateTests(candidate, baseline, policy, reports);
       console.log(`Coverage passed: lines ${after.total.lines.pct}%, branches ${after.total.branches.pct}%`);
     }, 'Test validation failed');
+  } else if (command === 'baseline') {
+    // Only the trusted baseline runs here. Its numbers are context for agents, never gate evidence.
+    const measured = runTestSuite(resolve(process.argv[3] ?? 'baseline'), policy,
+      resolve(process.env.SDLC_COVERAGE_DIR ?? '.sdlc-output/coverage'));
+    const coverage = { lines: measured.total.lines.pct, branches: measured.total.branches.pct };
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `coverage=${JSON.stringify(coverage)}\n`);
+    console.log(`Baseline coverage: lines ${coverage.lines}%, branches ${coverage.branches}%`);
   } else if (command === 'sarif') {
     reportFailure(() => {
       const directory = process.argv[3]!;
@@ -437,5 +526,5 @@ if (import.meta.main) {
   } else if (command === 'secrets') {
     reportFailure(() => validateSecrets(JSON.parse(readFileSync(process.argv[3]!, 'utf8')), process.argv[4]),
       'Secret scan validation failed');
-  } else throw new Error('Expected tests, sarif, audit, or secrets');
+  } else throw new Error('Expected tests, baseline, sarif, audit, or secrets');
 }

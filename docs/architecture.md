@@ -160,7 +160,7 @@ flowchart TD
     ProcAuthorize["Labeled-event or authenticated receipt sender is a human repository writer"]
     ProcIgnore["Ignore unauthorized intake"]
     ProcInitialize["Bind event request snapshot and default-branch revision"]
-    ProcBaseline["preflighting: scan baseline before inference"]
+    ProcBaseline["preflighting: scan baseline and measure its coverage before inference"]
     subgraph ProcPlanning["Research and human approval"]
         ProcResearch["researching: inspect context and propose plan"]
         ProcPlan["Version and hash the accepted plan proposal"]
@@ -186,7 +186,7 @@ flowchart TD
         ProcTest["testing: add or evaluate independent tests"]
         ProcTestChanges["Testing agent proposed file changes"]
         ProcPublishTests["Publish tests and invalidate older evidence"]
-        ProcValidate["validating: execute tests and measure coverage"]
+        ProcValidate["validating: compare coverage-ignore hints, execute tests, and measure coverage"]
         ProcDocument["documenting: reconcile docs with verified behaviour"]
         ProcDocChanges["Documentation agent proposed file changes"]
         ProcReview["reviewing: assess full feature and evidence"]
@@ -298,9 +298,9 @@ sequenceDiagram
   ApIssue-)ApControl: Issue event
   ApControl->>ApControl: Verify label-event sender and bind its issue snapshot
   ApControl->>ApState: Persist baseline preflight and registered scan job
-  ApControl-)ApChecks: Scan the bound baseline before inference
+  ApControl-)ApChecks: Scan the bound baseline and measure its coverage before inference
   ApChecks-->>ApControl: Current registered scan result
-  ApControl->>ApState: On success register research
+  ApControl->>ApState: On success store any baseline coverage and register research
   ApControl-)ApWorker: Dispatch the registered job
   ApWorker-->>ApControl: Artifact and completion event through GitHub
   ApControl->>ApControl: Validate result, version and hash proposed plan
@@ -452,7 +452,7 @@ sequenceDiagram
   HwState-->>HwWorker: Registered job, proposed or approved plan, tasks and evidence
   HwWorker->>HwWorker: Validate and migrate state in memory only
   HwWorker->>HwWorker: Check registered inputs and runnable state
-  HwWorker->>HwWorker: Derive capabilities with exact immutable baseline tests
+  HwWorker->>HwWorker: Derive capabilities: immutable baseline tests, coverage gate, and any current baseline numbers
     opt Matching incomplete draft
     HwWorker->>HwWorker: Restore only matching source, plan, workflow, task, step and execution hash
     end
@@ -607,8 +607,10 @@ flowchart TD
         GateAudit["npm dependency audit against lockfile"]
         GateSecrets["Checksum-pinned Gitleaks with trusted config"]
     end
+    GateMeasure["Optional job: measure probed baseline coverage for agents"]
     subgraph GateTests["validate stage: one required test job"]
         GateInstall["Install dependencies with scripts disabled"]
+        GateHints["Compare coverage-ignore hints with baseline before any code runs"]
         GateBaseline["Typecheck and execute baseline tests"]
         GateCandidate["Typecheck and execute candidate tests"]
         GateCoverage["Compare measured coverage to fixed policy"]
@@ -629,7 +631,10 @@ flowchart TD
     GateSarif -->|"Conclusion and any bounded diagnostics"| GateResult
     GateSecrets -->|"Conclusion and any redacted credential locations"| GateResult
     GateAudit -->|"Audit fails with any advisory diagnostics; secret step is skipped"| GateResult
-    GateStage -->|"validate"| GateInstall --> GateBaseline
+    GateStage -->|"Baseline preflight only"| GateMeasure
+    GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
+    GateStage -->|"validate"| GateInstall --> GateHints --> GateBaseline
+    GateHints -->|"Failure with each new hidden line"| GateResult
     GateBaseline --> GateCandidate --> GateCoverage
     GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
     GateBaseline -->|"Failure with no structured cause"| GateResult
@@ -643,7 +648,8 @@ flowchart TD
 
 `scan` requires `prepare`, `codeql`, and `security`. `validate` requires
 `prepare` and `tests`. `integrate` requires `prepare`, `integration`, and a valid
-tree-hash receipt; unrelated jobs are intentionally not required.
+tree-hash receipt; unrelated jobs are intentionally not required. A baseline
+preflight also runs the `coverage` job, which is never required.
 If preparation fails, the result job cannot produce an accepted report.
 For a registered target, every stage also requires `source`. A target's
 `integrate` tree hash comes only from `source`, which holds the read access
@@ -671,7 +677,9 @@ The current checks include:
   lifecycle scripts. A trusted runner invokes TypeScript and Node tests with
   c8, using test and source patterns from policy.
 - **Coverage:** at least 80% lines and 70% branches, with no permitted drop from
-  the baseline. Missing tests or invalid coverage data fail validation.
+  the baseline. Missing tests or invalid coverage data fail validation. A
+  coverage-ignore hint that hides a line that the baseline does not hide fails
+  validation before any code runs.
 
 On SARIF validation failure, the validator emits JSON-encoded diagnostics through
 a job output. Blocking findings include at most ten rule IDs, source locations,
@@ -725,6 +733,42 @@ repairable paths. The result job labels the text as untrusted check data. Other
 output keeps the generic failed-job blocker. The `sdlc-coverage` artifact keeps
 each suite's `lcov.info` and `tests.tap` reports.
 
+Before the test validator runs any code, it compares coverage-ignore hints. It
+reads each file that `policy.sourcePaths` selects in the candidate and in the
+baseline, and it parses the hints with the grammar of the pinned
+v8-to-istanbul, which c8 uses. These are the `c8`, `v8`, and `node:coverage`
+forms of `ignore next` with an optional count, `c8` and `v8` `ignore start` and
+`ignore stop`, and `node:coverage disable` and `enable`. A test compares this
+parser with the pinned parser, so a c8 upgrade that changes the grammar fails
+the suite. A candidate line that a hint hides fails when the baseline does not
+hide a line with the same trimmed text. Thus existing hints can move with
+their code, but a new hint, a moved hint, or new code in an existing ignored
+range is a `candidate_defect`. Its `coverage.ignore` diagnostic names the file
+and lists every new hidden line. It sets `path` and `line` to the first one
+only when a coding repair may change that file. The validator reads the
+files before candidate code runs, so that code cannot change them after the
+check. The selection includes dot directories, the contents of a directory
+whose name matches a pattern, and links to files, a superset of the files that
+c8 can measure. It skips `node_modules`, which c8 never measures. A file that
+no `policy.sourcePaths` pattern selects, such as a test file under `test/`, is
+not checked.
+
+A baseline preflight also measures baseline coverage for agents. The
+`coverage` job runs only the probed baseline at `scan_sha`, with no credential,
+under the trusted c8 configuration. It outputs the line and branch
+percentages. The result job copies them into the report only when that job
+succeeded and every required scan job passed. The controller accepts them only
+from a registered baseline preflight and stores them with the probed base SHA
+and the job's trusted revision. A worker adds them to `capabilities.coverage`
+only while both still match. The controller keeps them when it adopts a
+trusted revision that changes no protected path, at approval or between jobs.
+A new base, such as after an amendment integration, and the new trusted
+revision of `/sdlc amend` remove them. Intake, approval against a moved base,
+and `/sdlc revise` run a baseline preflight that measures them again. The
+numbers are context, never gate evidence: the `validate` stage
+measures both suites again. Baseline code can write the job's output, so a
+forged value can only mislead an agent.
+
 The security and final review agents assess the complete integrated diff and
 available evidence. They are advisory assessments with limited tool access,
 not proof that a feature is free of defects. Native GitHub rules and human
@@ -742,6 +786,15 @@ still leads to independent scans and deterministic validation as shown above.
 These are prompt-level completeness rules, not new schema-enforced fields or
 browser-validation capabilities. Test-only scope and baseline immutability at
 `state.baseSha` are unchanged.
+
+The shared worker instructions give research, coding, and testing the coverage
+gate: the trusted c8 configuration over `policy.sourcePaths`, the thresholds,
+`maxDrop`, and `capabilities.coverage`. A passing target script, such as
+`npm run verify`, does not prove that the gate passes, because the target can
+use weaker options. Agents remove a branch that no input can reach or add a
+test that reaches it, and they do not add coverage-ignore hints. A test job
+that finds a new branch that no test can reach reports a `candidate_defect`
+with the file and line, which goes to a coding repair before `validate`.
 
 The Security profile requires explicit coverage, findings, outstanding checks,
 and a handoff. It prioritizes high-risk paths without silently dropping other
@@ -1000,7 +1053,7 @@ flowchart LR
     ComponentReceipts -->|"Cursor, target API, and control revision"| ComponentGitHub
     ComponentGitHub -->|"Target state paths, run titles, and exposure rank"| ComponentTargets
     ComponentController -->|"Commands and plan approval"| ComponentDomain
-    ComponentController -->|"Jobs, cost observations and publication prerequisites"| ComponentLifecycle
+    ComponentController -->|"Jobs, cost observations, revision adoption, and publication prerequisites"| ComponentLifecycle
     ComponentController -->|"Platform operations"| ComponentGitHub
     ComponentController -->|"Validate results"| ComponentContracts
     ComponentController -->|"Restrict proposed changes"| ComponentChanges
@@ -1011,7 +1064,7 @@ flowchart LR
     ComponentGitHub -->|"Recheck approved integration authority"| ComponentRecovery
     ComponentGitHub -->|"Enforce dependency pins before publication"| ComponentDependencies
     ComponentWorker -->|"Read registered lifecycle"| ComponentGitHub
-    ComponentWorker -->|"Check approval integrity"| ComponentLifecycle
+    ComponentWorker -->|"Check approval integrity and read current baseline coverage"| ComponentLifecycle
     ComponentWorker -->|"Validate runtime policy, job inputs and reports"| ComponentContracts
     ComponentWorker -->|"Collect bounded text changes"| ComponentChanges
     ComponentWorker -->|"Shared permission, draft-path, and check-blocker path checks"| ComponentChanges
@@ -1041,7 +1094,7 @@ flowchart LR
 | [GitHub](../src/github.ts) | Effects | Adapter | State and repository writes |
 | [Worker](../src/worker.ts) | Execution | CLI | Prepare, fetch target source, and package results |
 | [Source](../src/source.ts) | Execution | Transport | Bundle target commits without executing them and restore them offline |
-| [Validator](../src/validate.ts) | Execution | CLI | Run tests, enforce gates, and report proven findings and candidate failures |
+| [Validator](../src/validate.ts) | Execution | CLI | Run tests, enforce gates and hint rules, measure baselines, and report proven findings and candidate failures |
 
 ## State and Evidence
 
@@ -1060,6 +1113,7 @@ flowchart LR
 | Dependency patch | Original and patched hashes bound to the current approved plan and accepted publication |
 | Pending cost | Original job identity, fixed expiry, and optional observed measurements; not execution authority |
 | Usage history | Settled job/persona attribution, observed model/token metadata, and any recorded accepted-result commit; not gate evidence |
+| Baseline coverage | Line and branch percentages of a measured baseline, bound to its base and trusted revision; agent context, not gate evidence |
 | Evidence | Accepted stage summary and run reference for one commit |
 | Feature PR | Published integrated feature, awaiting normal human review |
 
@@ -1110,6 +1164,12 @@ is backfilled from legacy plan prose. New phases and stages require the upgraded
 controller, profiles and workflows together. Recovery history and draft payloads
 are bounded, and state writes over 1 MB are rejected before publication.
 
+Optional `baselineCoverage` keeps the line and branch percentages from the last
+baseline preflight that measured them, with the measured `baseSha` and the
+trusted `controlSha`. Version-1 records cannot carry it. Records without it load
+unchanged, and agents then get no baseline numbers. Older strict readers reject
+it, so the controller, the worker, and the checks workflow deploy together.
+
 The storage adapter returns a transient `needsMigration` flag alongside the
 original file SHA. Only the controller saves the upgrade, before any command,
 PR processing, or terminal-state early return. This includes `pr_open`, `merged`,
@@ -1142,6 +1202,7 @@ Deploy only after older controller and worker runs are idle, following
 | `job.inputSha` | Source commit supplied to a particular worker |
 | `job.executionHash` and `job.stepId` | Bind an exact task breakdown and optional registered split step |
 | `job.probeSha` | Separate immutable baseline used by a registered preflight scan |
+| `baselineCoverage` | Agent-context coverage of the probed baseline, bound to that `baseSha` and to the trusted `controlSha`; never gate evidence |
 | `job.runId` | Accepted GitHub run for the registered job |
 | `spend` | Cumulative recorded runner time and AI credits |
 | `spend.models` | Optional distinct concrete model IDs observed in settled primary-agent receipts; informational, not a complete model history |
@@ -1160,7 +1221,10 @@ whole lifecycle, because `workflow_dispatch` always runs at the head: a pin left
 behind by unrelated commits would fail every worker's revision gate and stall the
 lifecycle silently. Between registered jobs the controller compares its pinned
 revision with the current head and adopts the head when no protected path
-differs. A protected-path difference means the trusted harness itself moved, so
+differs. Approval adopts the head on the same condition. Each adoption also
+moves the trusted revision of `baselineCoverage`, because the harness that
+measured it did not change. A protected-path difference means the trusted
+harness itself moved, so
 the lifecycle stops for a full revision or a maintainer-requested scoped amendment.
 Anything the comparison cannot judge cleanly, such as a revert, a force push, or
 a diff at the API's file cap, is treated as a protected-path change.
@@ -1570,7 +1634,9 @@ digest-bound bundle artifact.
 Agent inference credentials belong to `sdlc-agent`; they do not grant the
 controller's repository publishing authority. The CodeQL job has scoped
 `security-events: write`, but no App token and no candidate build.
-Candidate tests run in separate jobs without either App credential.
+Candidate tests run in separate jobs without either App credential. The
+optional `coverage` job also has neither credential, and it runs only baseline
+code.
 
 Before the agent starts, the agent job installs the dependencies of `source/`
 with `npm ci --ignore-scripts`. The step runs on the runner, outside the agent

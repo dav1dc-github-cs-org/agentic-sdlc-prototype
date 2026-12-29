@@ -80,6 +80,7 @@ jobs:
     outputs:
       base_sha: ${{ steps.context.outputs.base_sha }}
       scan_sha: ${{ steps.context.outputs.scan_sha }}
+      measure_baseline: ${{ steps.context.outputs.measure_baseline }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -247,6 +248,50 @@ jobs:
             ${{ runner.temp }}/audit.json
             ${{ runner.temp }}/secrets.json
           retention-days: 14
+  coverage:
+    needs: prepare
+    # A baseline preflight measures the probed baseline once. Only baseline code runs here, without credentials, and
+    # the numbers are agent context: the result never depends on this job, and the validate gate measures again.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && inputs.stage == 'scan' &&
+      needs.prepare.outputs.measure_baseline == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      coverage: ${{ steps.measure.outputs.coverage }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: inputs.target_id == ''
+        with:
+          ref: ${{ needs.prepare.outputs.scan_sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --prefix control
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: inputs.target_id != ''
+        with:
+          name: sdlc-source
+          path: .sdlc-source
+      - name: Materialize the verified target baseline
+        if: inputs.target_id != ''
+        run: node control/src/worker.ts materialize baseline "$SCAN_SHA"
+        env:
+          SCAN_SHA: ${{ needs.prepare.outputs.scan_sha }}
+      - name: Install dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts --prefix baseline
+      - name: Measure baseline coverage under the trusted configuration
+        id: measure
+        run: node control/src/validate.ts baseline baseline
+        env:
+          SDLC_COVERAGE_DIR: ${{ runner.temp }}/coverage
   tests:
     needs: prepare
     if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'validate'"
@@ -335,7 +380,7 @@ jobs:
           SDLC_BOT_LOGIN: ${{ vars.SDLC_APP_SLUG }}[bot]
   result:
     name: SDLC Check Result
-    needs: [source, prepare, codeql, security, tests, integration]
+    needs: [source, prepare, codeql, security, coverage, tests, integration]
     if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5

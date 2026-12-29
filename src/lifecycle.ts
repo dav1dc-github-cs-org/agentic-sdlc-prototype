@@ -125,6 +125,8 @@ export interface Lifecycle {
   planVersion?: number;
   preflight?: { kind: 'baseline' | 'dependencies' | 'installed'; sourceSha: string;
     resumePhase: 'researching' | 'awaiting_approval' | 'awaiting_amendment' | 'decomposing' };
+  // Measured by a baseline preflight under the trusted revision; context for agents, never gate evidence.
+  baselineCoverage?: { lines: number; branches: number; baseSha: string; controlSha: string };
   vendorRepair?: string;
   maintenanceRecovery?: string;
   feedback: string;
@@ -263,6 +265,20 @@ export function assertApproved(state: Lifecycle): void {
   state.plan.hash !== planHash(state.plan)) {
     throw new Error('An intact approved plan is required');
   }
+}
+
+// Only for a caller that proved that no protected path changed: the trusted harness that measured the baseline is the same.
+export function adoptControlRevision(state: Lifecycle, controlSha: string): void {
+  if (state.baselineCoverage?.controlSha === state.controlSha) state.baselineCoverage.controlSha = controlSha;
+  state.controlSha = controlSha;
+}
+
+// The gate compares each candidate with state.baseSha, so numbers for another base or harness would mislead an agent.
+export function currentBaselineCoverage(state: Lifecycle, controlSha = state.controlSha):
+  { lines: number; branches: number; sha: string } | undefined {
+  const measured = state.baselineCoverage;
+  if (!measured || measured.baseSha !== state.baseSha || measured.controlSha !== controlSha) return undefined;
+  return { lines: measured.lines, branches: measured.branches, sha: measured.baseSha };
 }
 
 export function executionHash(state: Lifecycle): string {

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { blockerSchema, policySchema } from '../src/contracts.ts';
-import { coverageFailures, runTestSuite, ScannerFailure, validateAudit, validateCoverage, validateSarif, validateSecrets, validateTests } from '../src/validate.ts';
+import { coverageFailures, hiddenLines, runTestSuite, ScannerFailure, validateAudit, validateCoverage, validateHiddenLines, validateSarif,
+  validateSecrets, validateTests } from '../src/validate.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const coverage = (lines: number, branches: number) => ({ total: { lines: { pct: lines }, branches: { pct: branches } } });
@@ -400,5 +402,128 @@ test('the test entry point reports a repair blocker only for a classified candid
     const unproven = execute(join(directory, 'baseline'), join(directory, 'missing'));
     assert.deepEqual(Object.keys(unproven), ['diagnostics']);
     assert.match(unproven.diagnostics, /^Baseline tests failed before the candidate ran: No tests discovered/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+// The pinned parser is the oracle, so a c8 upgrade that changes the hint grammar fails here before the gate drifts.
+test('the hidden-line parser matches the source parser of the pinned v8-to-istanbul', () => {
+  const CovSource = createRequire(import.meta.url)(resolve('node_modules/v8-to-istanbul/lib/source.js'));
+  const forms = ['/* c8 ignore next */', '/* c8 ignore next 2 */', 'x(); /* c8 ignore next */', '  /* v8 ignore next */',
+    '/* node:coverage ignore next */', '/* node:coverage ignore next 3 */', '/* c8 ignore start */', '/* c8 ignore stop */',
+    '/* v8 ignore start */', '/* |8 ignore start */', '/* node:coverage disable */', '/* node:coverage enable */',
+    'const s = "/* c8 ignore next */";', '/* c8  ignore next */', '/*c8 ignore next*/', '/* node:coverage ignore start */',
+    '/* c8 ignore next 0 */', '/* istanbul ignore next */', '// c8 ignore next', '/* c8 ignore next 2 */ y();'];
+  let state = 1;
+  const random = () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let sample = 0; sample < 300; sample += 1) {
+    const lines = Array.from({ length: 4 + Math.floor(random() * 12) }, (_, index) =>
+      random() < 0.45 ? forms[Math.floor(random() * forms.length)]! : `code${index}();`);
+    const text = lines.map(line => line + (random() < 0.2 ? '\r\n' : '\n')).join('') + (random() < 0.5 ? 'tail();' : '');
+    const expected = (new CovSource(text, 0).lines as { line: number; ignore: boolean }[]).filter(line => line.ignore).map(line => line.line);
+    assert.deepEqual([...hiddenLines(text).keys()], expected, JSON.stringify(text));
+  }
+});
+
+test('each coverage-ignore hint form fails when it is new, with the file and the line, before any code runs', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-hint-forms-'));
+  try {
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    const body = '  return text.length <= max ? text : text.slice(0, max);';
+    const cut = (...lines: string[]) => `export function cut(text: string, max: number): string {\n${lines.join('\n')}\n}\n`;
+    const forms: [string[], string][] = [
+      [['/* c8 ignore next */', body], '2-3'], [['/* v8 ignore next */', body], '2-3'], [['/* node:coverage ignore next */', body], '2-3'],
+      [['/* c8 ignore next 2 */', body], '2-4'], [['/* v8 ignore next 2 */', body], '2-4'], [['/* node:coverage ignore next 2 */', body], '2-4'],
+      [[`${body} /* c8 ignore next */`], '2'], [['/* c8 ignore start */', body, '/* c8 ignore stop */'], '2-4'],
+      [['/* v8 ignore start */', body, '/* v8 ignore stop */'], '2-4'], [['/* c8 ignore start */', body], '2-4'],
+      [['/* node:coverage disable */', body, '/* node:coverage enable */'], '2-4'],
+    ];
+    for (const [index, [lines, hidden]] of forms.entries()) {
+      const candidate = project(join(directory, `form-${index}`), { ...baselineFiles, 'src/text/cut.ts': cut(...lines) });
+      const found = failure(() => validateHiddenLines(candidate, baseline, policy));
+      assert.ok(found instanceof ScannerFailure, lines.join('\n'));
+      const size = hidden.includes('-') ? Number(hidden.split('-')[1]) - 1 : 1;
+      assert.equal(found.message, 'Coverage-ignore hints hide candidate lines in 1 file\n' +
+        `A coverage-ignore hint hides ${size} line${size === 1 ? '' : 's'} of src/text/cut.ts that the baseline does not hide: lines ${hidden}`);
+      assert.deepEqual(found.blocker, { category: 'candidate_defect', scope: 'repository', paths: ['src/text/cut.ts'],
+        constraint: 'A coverage-ignore hint must not hide a line that the baseline does not hide',
+        diagnostics: [{ tool: 'tests', ruleId: 'coverage.ignore', path: 'src/text/cut.ts', line: 2, message: found.message.split('\n')[1] }],
+        remedies: ['Remove the new coverage-ignore hints, then add tests that run the code or remove code that cannot run',
+          'Keep the existing hints and the lines that they hide unchanged'] });
+    }
+    // Text that the pinned parser does not read as a hint hides nothing.
+    for (const [index, hint] of ['/* istanbul ignore next */', '// c8 ignore next', '/*c8 ignore next*/',
+      '/* node:coverage ignore start */'].entries()) {
+      assert.doesNotThrow(() => validateHiddenLines(project(join(directory, `plain-${index}`),
+        { ...baselineFiles, 'src/text/cut.ts': cut(hint, body) }), baseline, policy));
+    }
+    // The gate reads the hints before it runs any code, so a candidate cannot rewrite its files after a check.
+    const run = project(join(directory, 'run'), { 'src/text/cut.ts': cut('/* c8 ignore next */', body),
+      'test/cut.test.ts': 'throw new Error("tests ran");\n' });
+    const ordered = failure(() => validateTests(run, baseline, policy, join(directory, 'reports')));
+    assert.ok(ordered instanceof ScannerFailure);
+    assert.deepEqual(ordered.blocker.diagnostics.map(item => item.ruleId), ['coverage.ignore']);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the hint check allows what the baseline hides and reads every file that the source patterns select', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-hint-baseline-'));
+  try {
+    const kept = (...extra: string[]) => 'export function kept(value: number): number {\n  /* c8 ignore next */\n' +
+      '  if (value < 0) return 0;\n  /* c8 ignore start */\n  if (value > 9) return 9;\n' + extra.join('') +
+      '  /* c8 ignore stop */\n  return value;\n}\n';
+    const shared = { ...baselineFiles, 'src/text/kept.ts': kept(), 'lib/real.ts': 'export const real = 1;\n' };
+    const baseline = project(join(directory, 'baseline'), shared);
+    symlinkSync('../../lib/real.ts', join(baseline, 'src/text/link.ts'));
+    const check = (name: string, files: Record<string, string>) => {
+      const candidate = project(join(directory, name), { ...shared, ...files });
+      symlinkSync('../../lib/real.ts', join(candidate, 'src/text/link.ts'));
+      symlinkSync('missing.ts', join(candidate, 'src/text/broken.ts'));
+      try { validateHiddenLines(candidate, baseline, policy); } catch (error) {
+        assert.ok(error instanceof ScannerFailure);
+        return error.blocker.diagnostics.map(({ path, line, message }) => ({ path, line, message }));
+      }
+      return [];
+    };
+    // Existing hidden lines may move or change indentation. A test file outside the source patterns is not checked, and
+    // c8 never measures node_modules.
+    assert.deepEqual(check('unchanged', {}), []);
+    assert.deepEqual(check('shifted', { 'src/text/kept.ts': `// Moved down.\n\n${kept().replace('  if (value < 0)', '    if (value < 0)')}`,
+      'test/hinted.test.ts': '/* c8 ignore next */\nexport const skipped = 1;\n',
+      'src/node_modules/dep/index.ts': '/* c8 ignore next */\nexport const vendored = 1;\n' }), []);
+    // Each hidden baseline line allows one candidate line with its text, so a copy of hidden code is new.
+    assert.deepEqual(check('copied', { 'src/text/kept.ts': `${kept()}export function again(value: number): number {\n` +
+      '  /* c8 ignore next */\n  if (value < 0) return 0;\n  return value;\n}\n' }), [{ path: 'src/text/kept.ts', line: 10,
+      message: 'A coverage-ignore hint hides 2 lines of src/text/kept.ts that the baseline does not hide: lines 10-11' }]);
+    const moved = kept().replace('  /* c8 ignore next */\n  if (value < 0) return 0;\n', '  if (value < 0) return 0;\n')
+      .replace('  return value;', '  /* c8 ignore next */\n  return value;');
+    assert.deepEqual(check('moved', { 'src/text/kept.ts': moved }), [{ path: 'src/text/kept.ts', line: 7,
+      message: 'A coverage-ignore hint hides 1 line of src/text/kept.ts that the baseline does not hide: lines 7' }]);
+    assert.deepEqual(check('inside', { 'src/text/kept.ts': kept('  if (value === 5) return 5;\n') }), [{ path: 'src/text/kept.ts', line: 6,
+      message: 'A coverage-ignore hint hides 1 line of src/text/kept.ts that the baseline does not hide: lines 6' }]);
+    // c8 measures dot directories, the contents of a directory that matches a pattern, and the target of a file link.
+    // A protected path is named only in the message, because no coding repair may edit it.
+    const hinted = '/* v8 ignore next */\nexport const hidden = 1;\n';
+    assert.deepEqual(check('selected', { 'src/.hidden/extra.ts': hinted, 'src/dir.ts/inner.js': hinted, 'lib/real.ts': hinted,
+      'src/extra.ts': hinted }).map(({ path, line, message }) => [path, line, message.replace(/ that the baseline.*/, '')]), [
+      ['src/.hidden/extra.ts', 1, 'A coverage-ignore hint hides 2 lines of src/.hidden/extra.ts'],
+      ['src/dir.ts/inner.js', 1, 'A coverage-ignore hint hides 2 lines of src/dir.ts/inner.js'],
+      [undefined, undefined, 'A coverage-ignore hint hides 2 lines of src/extra.ts'],
+      ['src/text/link.ts', 1, 'A coverage-ignore hint hides 2 lines of src/text/link.ts'],
+    ]);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the baseline entry point measures only the baseline and outputs its numbers for agents', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-baseline-entry-'));
+  const output = join(directory, 'github-output.txt');
+  try {
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    writeFileSync(output, '');
+    const result = spawnSync(process.execPath, [resolve('src/validate.ts'), 'baseline', baseline], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output, SDLC_COVERAGE_DIR: join(directory, 'reports') },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'coverage={"lines":100,"branches":100}\n');
+    assert.match(result.stdout, /^Baseline coverage: lines 100%, branches 100%$/m);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

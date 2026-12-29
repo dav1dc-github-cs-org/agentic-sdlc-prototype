@@ -5,10 +5,12 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { assessChanges, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges, type Capabilities } from './changes.ts';
-import { blockerSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change, type Policy } from './contracts.ts';
+import { blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change,
+  type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
 import { GitHub } from './github.ts';
-import { activeDecisions, assertJobAuthorization, executionHash, type Lifecycle, type Stage, type TargetRef } from './lifecycle.ts';
+import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type Stage,
+  type TargetRef } from './lifecycle.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory,
   verifyManifest, workerTarget } from './source.ts';
 import { registryPath } from './targets.ts';
@@ -142,9 +144,12 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   if (!record) throw new Error('No registered lifecycle');
   prepareContext(record.state, input);
   const baselineTests = target ? sourceManifest(record.state, target, input, policy) : await github.baselineTests(record.state);
-  const capabilities = describeCapabilities(record.state.job!.stage, policy, baselineTests);
+  const job = record.state.job!;
+  const capabilities = describeCapabilities(job.stage, policy, baselineTests, currentBaselineCoverage(record.state, job.controlSha));
+  // Only a baseline preflight measures coverage, and only of the probed baseline that it scans.
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT,
-    `base_sha=${shaSchema.parse(record.state.baseSha)}\nscan_sha=${record.state.job!.probeSha ?? input.sourceSha}\n`);
+    `base_sha=${shaSchema.parse(record.state.baseSha)}\nscan_sha=${job.probeSha ?? input.sourceSha}\n` +
+    `measure_baseline=${job.purpose === 'baseline_preflight'}\n`);
   const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
   if (record.state.job!.purpose === 'dependency_repair') {
     const changes = dependencyChanges(record.state, policy).filter(change => !record.state.dependencyPatches?.some(patch =>
@@ -229,7 +234,7 @@ function checks(): void {
   const stage = process.env.SDLC_STAGE;
   if (!['scan', 'validate', 'integrate'].includes(stage ?? '')) throw new Error('Unexpected check stage');
   const results = JSON.parse(process.env.SDLC_CHECK_RESULTS ?? '{}') as Record<string, {
-    result?: string; outputs?: { diagnostics?: string; blocker?: string; integration_hash?: string };
+    result?: string; outputs?: { diagnostics?: string; blocker?: string; integration_hash?: string; coverage?: string };
   }>;
   // A foreign target's Reader-zone source job fetches its code and computes its integration; nothing else may reach it.
   const target = Boolean(process.env.SDLC_TARGET_ID);
@@ -274,6 +279,12 @@ function checks(): void {
     constraint: 'Required deterministic checks have not completed successfully', diagnostics: failed.map(name => ({
       tool: 'platform' as const, message: `${name}: ${results[name]?.result ?? 'missing'}` })),
     remedies: ['Inspect the failed check and retry only within the bounded recovery budget'] };
+  // The optional coverage job runs only baseline code. Its numbers are agent context: they never decide this result.
+  let baselineCoverage: z.infer<typeof coverageNumbersSchema> | undefined;
+  const measured = results.coverage?.outputs?.coverage;
+  if (stage === 'scan' && !failed.length && results.coverage?.result === 'success' && measured && measured.length <= 200) {
+    try { baselineCoverage = coverageNumbersSchema.parse(JSON.parse(measured)); } catch { /* Malformed numbers add no context. */ }
+  }
   const url = `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   const report = reportSchema.parse({ jobId, inputSha,
     outcome: failed.length ? 'changes_requested' : 'pass',
@@ -282,6 +293,7 @@ function checks(): void {
         stage === 'integrate' ? 'Approved baseline and retained feature trees were integrated without overlapping changes.' :
         'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.',
     ...(blocker ? { blocker } : {}), ...(stage === 'integrate' && !failed.length ? { integrationHash } : {}),
+    ...(baselineCoverage ? { baselineCoverage } : {}),
     changes: [],
   });
   mkdirSync('.sdlc-output', { recursive: true });

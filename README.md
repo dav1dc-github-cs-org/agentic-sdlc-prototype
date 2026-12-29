@@ -14,7 +14,7 @@ projects, not a production-ready guarantee of correct or secure AI output.
 
 ```mermaid
 flowchart TD
-  issue[Trusted issue label] --> preflight[Baseline scanner preflight]
+  issue[Trusted issue label] --> preflight[Baseline scanner preflight and coverage measurement]
   preflight --> research[Research and proposed plan]
   research --> dependencies[Preflight declared dependencies when needed]
   dependencies --> approval{Requester approval}
@@ -30,7 +30,7 @@ flowchart TD
   scans --> security[Independent security agent]
   security --> testing[Independent testing agent]
   testing -->|Tests changed| scans
-  testing -->|No changes| validation[Execute tests and compare coverage]
+  testing -->|No changes| validation[Check coverage hints, execute tests, and compare coverage]
   security -->|Tests already prepared| validation
   validation --> documentation[Documentation agent]
   documentation -->|Docs changed| scans
@@ -242,7 +242,7 @@ compiler upgrades require deliberate review and validation.
 | [Dependencies](src/dependencies.ts) | Pinned artifact preflight, alternatives, integrity and patch provenance |
 | [GitHub adapter](src/github.ts) | Compare-and-swap state, task links, authenticated run discovery, restricted publishing |
 | [Worker](src/worker.ts) | Validate registered jobs and package bounded proposals |
-| [Validation](src/validate.ts) | Actual tests, coverage comparison, scanner-result enforcement, proven-failure diagnostics |
+| [Validation](src/validate.ts) | Actual tests, coverage comparison, coverage-ignore hint check, baseline coverage measurement, scanner-result enforcement, proven-failure diagnostics |
 | [Policy](.github/sdlc/policy.json) | File restrictions, test discovery, thresholds, and execution budgets |
 | [Targets](src/targets.ts) | Foreign target registry, binding checks, and target-qualified run identity |
 | [Reconcile](src/reconcile.ts) | Issue and target selection, per-target failure isolation, stale-run rejection |
@@ -410,6 +410,9 @@ issue when the PR merges.
  additional. Configure organization spending controls as well.
 - Coverage must reach 80% lines and 70% branches, with no drop from the baseline.
  Coverage is a minimum signal, not a substitute for meaningful assertions.
+ A coverage-ignore hint that hides a line that the baseline does not hide fails
+ validation. Agents receive these gate rules, and the baseline percentages when
+ a baseline preflight measured them, as context only; `validate` measures again.
 - Existing baseline test files and automation policy are immutable to agents.
  In this repository, top-level controller source files are also protected.
  To adapt the pipeline to an application, review the source/test paths and

@@ -9,7 +9,7 @@ import { policySchema } from '../src/contracts.ts';
 import { createLifecycle, executionHash, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { describeCapabilities } from '../src/changes.ts';
-import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
+import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
@@ -112,7 +112,7 @@ globalThis.fetch = async (input, init) => {
     const capabilities = describeCapabilities('code', policy, ['test/existing.test.ts']);
     assert.deepEqual(JSON.parse(readFileSync(join(valid.workspace, '.sdlc-context.json'), 'utf8')),
       { state, policy, capabilities, decisions });
-    assert.equal(readFileSync(valid.output, 'utf8'), `base_sha=${state.baseSha}\nscan_sha=${state.headSha}\n`);
+    assert.equal(readFileSync(valid.output, 'utf8'), `base_sha=${state.baseSha}\nscan_sha=${state.headSha}\nmeasure_baseline=false\n`);
     assert.equal(JSON.parse(readFileSync(join(valid.workspace, '.sdlc-output/result.json'), 'utf8')).outcome, 'blocked');
     for (const [path, allowed] of [['test/feature/new.test.ts', true], ['test/existing.test.ts', false], ['src/controller.ts', false]] as const) {
       const checked = spawnSync(process.execPath, [script, 'check', path], {
@@ -138,6 +138,28 @@ globalThis.fetch = async (input, init) => {
     assert.equal(configured.result.status, 0, configured.result.stderr);
     assert.deepEqual(JSON.parse(readFileSync(join(configured.workspace, '.sdlc-context.json'), 'utf8')),
       { state, policy: { ...policy, maxJobCredits: 500 }, capabilities, decisions });
+
+    // Agents get baseline numbers only while they describe the current base under the job's trusted revision.
+    const gate = { sourcePaths: policy.sourcePaths, minimum: { lines: policy.coverage.lines, branches: policy.coverage.branches },
+      maxDrop: policy.coverage.maxDrop };
+    assert.deepEqual(capabilities.coverage, gate);
+    const measuredState = { ...state, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha, controlSha: job.controlSha } };
+    const measured = execute('measured', measuredState);
+    assert.equal(measured.result.status, 0, measured.result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(join(measured.workspace, '.sdlc-context.json'), 'utf8')).capabilities.coverage,
+      { ...gate, baseline: { lines: 97.5, branches: 90, sha: state.baseSha } });
+    for (const [name, binding] of [['moved-base', { baseSha: 'e'.repeat(40) }], ['other-harness', { controlSha: 'f'.repeat(40) }]] as const) {
+      const stale = execute(name, { ...measuredState, baselineCoverage: { ...measuredState.baselineCoverage, ...binding } });
+      assert.equal(stale.result.status, 0, stale.result.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(join(stale.workspace, '.sdlc-context.json'), 'utf8')).capabilities, capabilities);
+    }
+    // Only a baseline preflight asks the checks workflow to measure, and only the commit that it probes.
+    const preflightState = createLifecycle(123, 'requester', 'Feature', sourceSha);
+    enterPreflight(preflightState, 'baseline', 'researching');
+    const probe = startJob(preflightState, 'scan', '2026-09-08T12:00:00Z');
+    const preflight = execute('preflight', preflightState, { SDLC_JOB: probe.id, SDLC_STAGE: 'scan' });
+    assert.equal(preflight.result.status, 0, preflight.result.stderr);
+    assert.equal(readFileSync(preflight.output, 'utf8'), `base_sha=${sourceSha}\nscan_sha=${probe.probeSha}\nmeasure_baseline=true\n`);
     const invalidLimit = execute('invalid-limit', state, { SDLC_AIC_CREDIT_LIMIT: '0' });
     assert.notEqual(invalidLimit.result.status, 0);
     assert.match(invalidLimit.result.stderr, /SDLC_AIC_CREDIT_LIMIT/);
@@ -351,7 +373,7 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
   const script = resolve('src/worker.ts');
   try {
     const execute = (stage: string, results: Record<string, { result: string; outputs?: {
-      diagnostics?: string; integration_hash?: string; blocker?: string;
+      diagnostics?: string; integration_hash?: string; blocker?: string; coverage?: string;
     } }>) => {
       execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
         ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: stage,
@@ -383,6 +405,20 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
     } }), execute('scan', good));
     assert.equal(execute('validate', { prepare: { result: 'success' }, tests: { result: 'success' } }).outcome, 'pass');
     assert.equal(execute('validate', {}).outcome, 'changes_requested');
+    // Baseline numbers come only from a successful coverage job in a passing scan, and they never decide the result.
+    const numbers = { lines: 97.5, branches: 90 };
+    const measured = { result: 'success', outputs: { coverage: JSON.stringify(numbers) } };
+    assert.deepEqual(execute('scan', { ...good, coverage: measured }), { ...execute('scan', good), baselineCoverage: numbers });
+    assert.deepEqual(execute('scan', { ...good, coverage: { result: 'failure' } }), execute('scan', good));
+    for (const results of [{ ...good, coverage: { ...measured, result: 'failure' } }, { ...good, security: { result: 'failure' }, coverage: measured },
+      { ...good, coverage: { result: 'success', outputs: { coverage: JSON.stringify({ ...numbers, lines: 101 }) } } },
+      { ...good, coverage: { result: 'success', outputs: { coverage: JSON.stringify({ ...numbers, extra: 1 }) } } },
+      { ...good, coverage: { result: 'success', outputs: { coverage: '{' } } },
+      { ...good, coverage: { result: 'success', outputs: { coverage: JSON.stringify(numbers).padEnd(201) } } }]) {
+      assert.equal(execute('scan', results).baselineCoverage, undefined);
+    }
+    assert.equal(execute('validate', { prepare: { result: 'success' }, tests: { result: 'success' }, coverage: measured })
+      .baselineCoverage, undefined);
     const integrated = { prepare: { result: 'success' }, integration: { result: 'success', outputs: { integration_hash: 'a'.repeat(64) } } };
     assert.equal(execute('integrate', integrated).outcome, 'pass');
     assert.equal(execute('integrate', { ...integrated, integration: { result: 'success' } }).outcome, 'changes_requested');
