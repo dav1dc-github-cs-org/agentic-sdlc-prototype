@@ -186,7 +186,7 @@ flowchart TD
         ProcTest["testing: add or evaluate independent tests"]
         ProcTestChanges["Testing agent proposed file changes"]
         ProcPublishTests["Publish tests and invalidate older evidence"]
-        ProcValidate["validating: compare coverage-ignore hints, execute tests, and measure coverage"]
+        ProcValidate["validating: compare coverage-ignore hints, execute tests, check measured files, and measure coverage"]
         ProcDocument["documenting: reconcile docs with verified behaviour"]
         ProcDocChanges["Documentation agent proposed file changes"]
         ProcReview["reviewing: assess full feature and evidence"]
@@ -611,9 +611,10 @@ flowchart TD
     GateMeasure["Optional job: measure probed baseline coverage for agents"]
     subgraph GateTests["validate stage: one required test job"]
         GateInstall["Install dependencies with scripts disabled"]
-        GateHints["Compare coverage-ignore hints with baseline before any code runs"]
-        GateBaseline["Typecheck and execute baseline tests"]
+        GateHints["Compare coverage-ignore hints with baseline and record file digests before any code runs"]
+        GateBaseline["Typecheck and execute baseline tests, then confirm their measured files are unchanged"]
         GateCandidate["Typecheck and execute candidate tests"]
+        GateSources["Confirm each measured file keeps the bytes that the hint check read"]
         GateCoverage["Compare measured coverage to fixed policy"]
     end
     GateResult["Separate result job checks required job conclusions"]
@@ -636,7 +637,8 @@ flowchart TD
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
     GateStage -->|"validate"| GateInstall --> GateHints --> GateBaseline
     GateHints -->|"Failure with each new hidden line"| GateResult
-    GateBaseline --> GateCandidate --> GateCoverage
+    GateBaseline --> GateCandidate --> GateSources --> GateCoverage
+    GateSources -->|"Failure with each changed or missing file"| GateResult
     GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
     GateBaseline -->|"Failure with no structured cause"| GateResult
     GateCandidate -->|"Failure and any proven cause"| GateResult
@@ -680,7 +682,8 @@ The current checks include:
 - **Coverage:** at least 80% lines and 70% branches, with no permitted drop from
   the baseline. Missing tests or invalid coverage data fail validation. A
   coverage-ignore hint that hides a line that the baseline does not hide fails
-  validation before any code runs.
+  validation before any code runs. A test that changes or deletes a measured
+  file fails validation after the tests run.
 
 On SARIF validation failure, the validator emits JSON-encoded diagnostics through
 a job output. Blocking findings include at most ten rule IDs, source locations,
@@ -754,8 +757,18 @@ their code, but a new hint, a moved hint, or new code in an existing ignored
 range is a `candidate_defect`. Its `coverage.ignore` diagnostic names the file
 and lists every new hidden line. It sets `path` and `line` to the first one
 only when a coding repair may change that file. The validator reads the
-files before candidate code runs, so that code cannot change them after the
-check. The selection includes dot directories, the contents of a directory
+files before candidate code runs and keeps the SHA-256 digest of each one. The
+tests run in the same checkout, and c8 reads the files after the tests, so a
+test could add a hint or delete an uncovered file after the check. After the
+candidate tests, a file that has different bytes or is missing is a
+`candidate_defect` with a `coverage.source` diagnostic, which sets `path` only
+when a coding repair may change that file. The baseline suite gets the same
+check, because the candidate runs every baseline test: a baseline test that
+changes a measured file is a baseline failure, not a candidate defect. This
+check compares bytes after the run; it does not isolate the run. Candidate code
+can still restore a file before the check reads it, add a file that a pattern
+selects, or write the raw coverage data of c8, so human review of the tests
+stays necessary. The selection includes dot directories, the contents of a directory
 whose name matches a pattern, and links to files, a superset of the files that
 c8 can measure. It skips `node_modules`, which c8 never measures. A file that
 no `policy.sourcePaths` pattern selects, such as a test file under `test/`, is

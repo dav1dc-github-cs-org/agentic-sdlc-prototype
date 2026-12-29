@@ -695,7 +695,9 @@ repository, so agents see the target issue only through lifecycle state.
   or c8 options, so a target `npm run verify` with weaker thresholds can pass
   while the gate fails. A coverage-ignore hint, such as `/* c8 ignore next */`,
   that hides a line that the baseline does not hide fails the gate. Hints that
-  are already on the target's default branch stay allowed.
+  are already on the target's default branch stay allowed. A test that changes
+  or deletes a file that `policy.sourcePaths` selects also fails the gate, so
+  target tests must write their data somewhere else.
 - **Policy:** this repository's [policy](../.github/sdlc/policy.json) applies to
   every target, including source, test, docs, and protected path patterns,
   thresholds, and budgets. Lay the target out to match, or use a separate
@@ -1441,9 +1443,12 @@ receipt never clears an earlier incomplete-history warning. Turning
 ### Blocked Validation Repairs
 
 The `validate` stage first compares coverage-ignore hints, before any code
-runs. It then runs the baseline suite and then the candidate suite. The
+runs. It then runs the baseline suite and then the candidate suite. After each
+suite, it confirms that each measured source file keeps the bytes that it read
+before that suite. The
 trusted test validator classifies only a candidate failure that it can prove: a
-new hidden line, TypeScript errors, failing tests, or coverage below the policy
+new hidden line, TypeScript errors, failing tests, a measured file that the
+candidate tests changed or deleted, or coverage below the policy
 minimum or below the baseline. It reports the failure as a `candidate_defect`
 with `tests` diagnostics. The controller then requests a targeted coding repair
 within the repair and attempt budgets. A repair makes a new candidate commit, so
@@ -1459,6 +1464,11 @@ every gate runs again.
   copy of hidden code, and new code in an existing `ignore start` range. Remove the new hints, then add
   tests that run the code or remove code that cannot run. Leave the baseline's
   hints and the lines that they hide unchanged; they can move with their code.
+  A `coverage.source` diagnostic names a measured file that the candidate
+  tests changed or deleted after this check, for example to add a hint or to
+  remove an uncovered file. Change the tests so that they leave measured files
+  unchanged. This check compares bytes after the run and does not isolate it,
+  so also review what the tests write.
 3. A diagnostic sets `path` only when a coding repair may change that file.
   Protected files and test files appear only in the message text. Thus a
   failing immutable test asks for a source repair, never for baseline
@@ -1469,6 +1479,8 @@ every gate runs again.
 5. A baseline failure, a timeout, a signal, or output that the validator cannot
   parse has no structured cause. Node reports a test timeout, and a test file
   that a signal stopped, as a failed test; the validator ignores those records.
+  A baseline test that changes or deletes a measured file is a baseline
+  failure.
   The check reports `incomplete_work`, which
   reruns the same input once and then blocks. Repair the baseline or the
   environment through a reviewed change, then continue as in

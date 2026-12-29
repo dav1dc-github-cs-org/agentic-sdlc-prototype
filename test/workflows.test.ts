@@ -597,7 +597,8 @@ test('agents learn the trusted coverage gate and may not hide lines from it', ()
   assert.match(instructions, /use a form with no runtime branch/);
   assert.match(instructions, /Do not add coverage-ignore hints such as `\/\* c8 ignore next \*\/`/);
   assert.match(instructions, /rejects a hint that hides a line that the baseline does not hide/);
-  assert.match(instructions, /Research states this rule in the plan's verification approach/);
+  assert.match(instructions, /Tests must not write, move, or delete a file that `policy\.sourcePaths` selects; the gate also rejects a test run that changes one\. Write test data to a temporary directory\./);
+  assert.match(instructions, /Research states these rules in the plan's verification approach/);
   assert.match(instructions, /reports `changes_requested` with a `candidate_defect` blocker that names the file and the line/);
 });
 

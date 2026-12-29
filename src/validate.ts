@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, globSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -409,12 +410,17 @@ function measuredSources(checkout: string, policy: Policy): string[] {
   return files.sort();
 }
 
-// A static check before any code runs, so candidate code cannot change the files that it reads. A line that the
-// baseline hides stays allowed while its text is unchanged; any other hidden line hides candidate code from the gate.
-export function validateHiddenLines(candidate: string, baseline: string, policy: Policy): void {
+const sha256 = (content: Uint8Array) => createHash('sha256').update(content).digest('hex');
+
+// A static check before any code runs. A line that the baseline hides stays allowed while its text is unchanged; any
+// other hidden line hides candidate code from the gate. It returns the digest of each file that it read.
+export function validateHiddenLines(candidate: string, baseline: string, policy: Policy): Map<string, string> {
   const diagnostics: Diagnostic[] = [];
+  const digests = new Map<string, string>();
   for (const path of measuredSources(candidate, policy)) {
-    const hidden = hiddenLines(readFileSync(join(candidate, path), 'utf8'));
+    const content = readFileSync(join(candidate, path));
+    digests.set(path, sha256(content));
+    const hidden = hiddenLines(content.toString('utf8'));
     if (!hidden.size) continue;
     const allowed = new Map<string, number>();
     try {
@@ -434,6 +440,27 @@ export function validateHiddenLines(candidate: string, baseline: string, policy:
     diagnostics, diagnostics.length, 'A coverage-ignore hint must not hide a line that the baseline does not hide',
     ['Remove the new coverage-ignore hints, then add tests that run the code or remove code that cannot run',
       'Keep the existing hints and the lines that they hide unchanged']);
+  return digests;
+}
+
+// The tests run in the checkout after the check and c8 reads the files after the tests, so a test could add a hint or
+// delete an uncovered file. Each file that the check read must keep its bytes. Files that a test adds are not checked.
+function changedSources(checkout: string, digests: Map<string, string>): { path: string; missing: boolean }[] {
+  return [...digests].flatMap(([path, expected]) => {
+    let actual: string | undefined;
+    try { actual = sha256(readFileSync(join(checkout, path))); } catch { /* A missing or unreadable file has no digest. */ }
+    return actual === expected ? [] : [{ path, missing: actual === undefined }];
+  });
+}
+
+function sourceFailure(changed: { path: string; missing: boolean }[], policy: Policy): ScannerFailure {
+  const diagnostics = changed.map(({ path, missing }): Diagnostic => ({ tool: 'tests', ruleId: 'coverage.source',
+    ...(isRepairableSourcePath(path, policy) ? { path } : {}),
+    message: clean(missing ? `${path} is missing or unreadable after the candidate tests ran` :
+      `${path} changed while the candidate tests ran`, 1000) }));
+  return checkFailure(`Candidate tests changed ${count(changed.length, 'measured source file')}`, diagnostics, changed.length,
+    'Tests must leave each measured source file as the coverage-ignore check read it',
+    ['Change the tests so that they do not write, move, or delete measured source files', 'Write test data to a temporary directory']);
 }
 
 export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false): Coverage {
@@ -475,14 +502,23 @@ export function runTestSuite(checkout: string, policy: Policy, reports: string, 
 
 // Candidate code runs in this job and can write its outputs, so the check result accepts only the narrow repair shape.
 export function validateTests(candidate: string, baseline: string, policy: Policy, reports: string): Coverage {
-  validateHiddenLines(candidate, baseline, policy);
+  const measured = validateHiddenLines(candidate, baseline, policy);
   let before: Coverage;
   try {
+    const trusted = new Map(measuredSources(baseline, policy).map(path => [path, sha256(readFileSync(join(baseline, path)))]));
     before = runTestSuite(baseline, policy, join(reports, 'baseline'));
+    // The candidate runs the same tests, so a baseline test that changes a measured file is not a candidate defect.
+    const changed = changedSources(baseline, trusted).map(item => item.path);
+    if (changed.length) {
+      throw new Error(clean(`The baseline tests changed ${count(changed.length, 'measured source file')}: ` +
+        `${changed.slice(0, 10).join(', ')}${changed.length > 10 ? ` and ${changed.length - 10} more` : ''}`, 2000));
+    }
   } catch (error) {
     throw new Error(`Baseline tests failed before the candidate ran: ${error instanceof Error ? error.message : String(error)}`);
   }
   const after = runTestSuite(candidate, policy, join(reports, 'candidate'), true);
+  const changed = changedSources(candidate, measured);
+  if (changed.length) throw sourceFailure(changed, policy);
   const failures = coverageFailures(before, after, policy);
   if (failures.length) throw coverageFailure(failures, candidate, baseline, reports, policy);
   return after;

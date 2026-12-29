@@ -446,7 +446,8 @@ test('the test entry point reports a repair blocker only for a classified candid
     assert.equal(regressed.blocker.diagnostics[0].line, 5);
     const unproven = execute(join(directory, 'baseline'), join(directory, 'missing'));
     assert.deepEqual(Object.keys(unproven), ['diagnostics']);
-    assert.match(unproven.diagnostics, /^Baseline tests failed before the candidate ran: No tests discovered/);
+    // The baseline digests are read before its tests run, so a missing directory fails there.
+    assert.match(unproven.diagnostics, /^Baseline tests failed before the candidate ran: ENOENT: no such file or directory, scandir /);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -501,12 +502,54 @@ test('each coverage-ignore hint form fails when it is new, with the file and the
       assert.doesNotThrow(() => validateHiddenLines(project(join(directory, `plain-${index}`),
         { ...baselineFiles, 'src/text/cut.ts': cut(hint, body) }), baseline, policy));
     }
-    // The gate reads the hints before it runs any code, so a candidate cannot rewrite its files after a check.
+    // The gate reads the hints before it runs any code.
     const run = project(join(directory, 'run'), { 'src/text/cut.ts': cut('/* c8 ignore next */', body),
       'test/cut.test.ts': 'throw new Error("tests ran");\n' });
     const ordered = failure(() => validateTests(run, baseline, policy, join(directory, 'reports')));
     assert.ok(ordered instanceof ScannerFailure);
     assert.deepEqual(ordered.blocker.diagnostics.map(item => item.ruleId), ['coverage.ignore']);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a test that changes or deletes a measured file fails the gate, and a baseline test that does so is not a candidate defect', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-measured-'));
+  try {
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    // Without the check this passes: c8 reads the hints that hide the unreachable fallback and the unused protected file,
+    // and no longer sees the uncovered file.
+    const rewrite = 'import assert from "node:assert/strict"; import { readFileSync, rmSync, writeFileSync } from "node:fs"; ' +
+      'import test from "node:test";\nconst path = new URL("../src/text/cut.ts", import.meta.url);\n' +
+      'writeFileSync(path, readFileSync(path, "utf8").replace("  for (", "  /* c8 ignore start */\\n  for (")\n' +
+      '  .replace("  return chars.slice", "  /* c8 ignore stop */\\n  return chars.slice"));\n' +
+      'writeFileSync(new URL("../src/extra.ts", import.meta.url), "/* c8 ignore next */\\nexport const extra = 1;\\n");\n' +
+      'rmSync(new URL("../src/text/unused.ts", import.meta.url));\nconst { cut } = await import("../src/text/cut.ts");\n' +
+      'test("short", () => assert.equal(cut("ab", 5), "ab"));\ntest("long", () => assert.equal(cut("abcdef", 3), "abc"));\n' +
+      'test("words", () => assert.equal(cut("ab cd", 3), "ab"));\n';
+    const candidate = project(join(directory, 'candidate'), { 'src/text/cut.ts': unreachable['src/text/cut.ts'],
+      'src/text/unused.ts': 'export function unused(): number {\n  return 1;\n}\n', 'src/extra.ts': 'export const extra = 1;\n',
+      'test/cut.test.ts': rewrite });
+    const found = failure(() => validateTests(candidate, baseline, policy, join(directory, 'reports')));
+    assert.ok(found instanceof ScannerFailure);
+    // A protected path is named only in the message, because no coding repair may edit it.
+    const messages = ['src/extra.ts changed while the candidate tests ran', 'src/text/cut.ts changed while the candidate tests ran',
+      'src/text/unused.ts is missing or unreadable after the candidate tests ran'];
+    assert.equal(found.message, `Candidate tests changed 3 measured source files\n${messages.join('\n')}`);
+    assert.deepEqual(found.blocker, { category: 'candidate_defect', scope: 'repository', paths: ['src/text/cut.ts', 'src/text/unused.ts'],
+      constraint: 'Tests must leave each measured source file as the coverage-ignore check read it',
+      diagnostics: [{ tool: 'tests', ruleId: 'coverage.source', message: messages[0] },
+        { tool: 'tests', ruleId: 'coverage.source', path: 'src/text/cut.ts', message: messages[1] },
+        { tool: 'tests', ruleId: 'coverage.source', path: 'src/text/unused.ts', message: messages[2] }],
+      remedies: ['Change the tests so that they do not write, move, or delete measured source files',
+        'Write test data to a temporary directory'] });
+
+    // The candidate runs every baseline test, so a baseline test that changes a measured file stops the gate first.
+    const touching = { ...baselineFiles, 'test/touch.test.ts': 'import { appendFileSync } from "node:fs";\n' +
+      'appendFileSync(new URL("../src/text/cut.ts", import.meta.url), "// touched\\n");\n' };
+    const trusted = failure(() => validateTests(project(join(directory, 'same'), touching),
+      project(join(directory, 'touching'), touching), policy, join(directory, 'trusted')));
+    assert.ok(trusted instanceof Error && !(trusted instanceof ScannerFailure));
+    assert.equal(trusted.message, 'Baseline tests failed before the candidate ran: ' +
+      'The baseline tests changed 1 measured source file: src/text/cut.ts');
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

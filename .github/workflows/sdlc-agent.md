@@ -353,7 +353,10 @@ that is in range, use a form with no runtime branch. Otherwise, add a test that
 reaches each new branch. Do not add coverage-ignore hints such as
 `/* c8 ignore next */`, and do not change the lines that an existing hint hides:
 the gate rejects a hint that hides a line that the baseline does not hide.
-Research states this rule in the plan's verification approach. A test job that
+Tests must not write, move, or delete a file that `policy.sourcePaths` selects;
+the gate also rejects a test run that changes one. Write test data to a
+temporary directory.
+Research states these rules in the plan's verification approach. A test job that
 finds a new branch that no test can reach reports `changes_requested` with a
 `candidate_defect` blocker that names the file and the line.
 
