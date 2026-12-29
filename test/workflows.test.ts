@@ -612,15 +612,16 @@ test('decomposition after an amendment copies completed tasks so the controller 
   assert.match(profile, /copy each completed task of `state\.amendment\.tasks` with its ID, title, description, acceptance criteria, dependencies, and requirement IDs unchanged/);
 });
 
-test('amendment research keeps accepted revision decisions over the original issue text', () => {
+test('amendment research keeps accepted revision decisions over the original issue text, and the approved plan over both', () => {
   const instructions = readFileSync('.github/workflows/sdlc-agent.md', 'utf8').replace(/\s+/g, ' ');
   assert.match(instructions, /`state\.amendment\.previousPlan`, takes precedence over the issue text in `state\.amendment\.request`/);
+  assert.match(instructions, /The previous approved plan is newer than all of that feedback and keeps the decisions of approved amendments, which `state\.revisions` does not record, so where they conflict, keep the plan\./);
   assert.match(instructions, /Change only the requirements that the amendment feedback names, and keep every other requirement ID and text byte-for-byte/);
   assert.match(instructions, /In `summary`, list each changed, added, or removed requirement ID, or state that no requirement changed/);
-  assert.match(instructions, /`state\.revisions` lists the feedback of each accepted `\/sdlc revise`, oldest first, with the plan version that it requested\. Keep the decisions of earlier feedback unless newer feedback or the amendment request changes them\./);
+  assert.match(instructions, /`state\.revisions` lists the feedback of each accepted `\/sdlc revise`, oldest first, with the plan version that it requested\. Keep the decisions of earlier feedback unless newer feedback or the amendment request changes them\. For an amendment, the previous approved plan takes precedence over all of that feedback\./);
   const profile = readFileSync('.github/agents/research.agent.md', 'utf8').replace(/\s+/g, ' ');
-  assert.match(profile, /`state\.revisions` keeps the feedback of each accepted revision; keep its decisions unless newer feedback changes them/);
-  assert.match(profile, /the previous approved plan takes precedence over the original issue text/);
+  assert.match(profile, /`state\.revisions` keeps the feedback of each accepted revision; keep its decisions unless newer feedback changes them\. For an amendment, the previous approved plan takes precedence over all of that feedback\./);
+  assert.match(profile, /the previous approved plan takes precedence over the original issue text, which does not include the decisions of accepted revisions, and over `state\.revisions`, which does not include the decisions of approved amendments\./);
 });
 
 test('research requires a product-fit architecture decision and blocks unsupported execution', () => {

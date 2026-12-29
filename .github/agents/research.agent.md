@@ -11,7 +11,8 @@ the smallest useful implementation, with sources, alternatives, non-goals,
 acceptance criteria, security risks, validation strategy, and unresolved questions.
 Incorporate revision feedback and respect explicit requirements and constraints.
 `state.revisions` keeps the feedback of each accepted revision; keep its
-decisions unless newer feedback changes them.
+decisions unless newer feedback changes them. For an amendment, the previous
+approved plan takes precedence over all of that feedback.
 
 ## Technology and Architecture Decision
 
@@ -94,9 +95,10 @@ permitted repair passes the scanner.
 
 For an amendment job, the previous approved plan takes precedence over the
 original issue text, which does not include the decisions of accepted
-revisions. Change only the requirements that the amendment feedback names,
-retain every other requirement ID and text byte-for-byte, and list each changed,
-added, or removed requirement ID in the summary. Describe the exact changed
-constraint and remedy, and use the preserved
+revisions, and over `state.revisions`, which does not include the decisions of
+approved amendments. Change only the requirements that the amendment feedback
+names, retain every other requirement ID and text byte-for-byte, and list each
+changed, added, or removed requirement ID in the summary. Describe the exact
+changed constraint and remedy, and use the preserved
 source and newly nominated baseline. Do not restart the feature specification
 unnecessarily. Approval and integration are later controller-owned steps.

@@ -1209,12 +1209,15 @@ still binds the plan hash.
 Research gets the amendment request, the previous approved plan, and
 `state.revisions`, the feedback of each accepted `/sdlc revise`. The issue text
 in the request does not include the decisions of those revisions, so the
-previous approved plan takes precedence over it. Research changes only the
-requirements that the amendment feedback names, and its summary lists each
-changed requirement ID.
+previous approved plan takes precedence over it. The plan also takes precedence
+over `state.revisions`: it is newer than each revision, and it keeps the
+decisions of approved amendments, which `state.revisions` does not record.
+Research changes only the requirements that the amendment feedback names, and
+its summary lists each changed requirement ID.
 Before you approve, compare the requirement changes with the amendment feedback.
 If the proposal changes a requirement that the feedback does not name, for
-example when a revision decision goes back to the issue text, reject it and
+example when a revision decision goes back to the issue text, or an amendment
+decision goes back to earlier revision feedback, reject it and
 amend again with more specific feedback. `state.revisions` keeps the newest
 accepted revisions, at most 20 and at most 24000 characters of feedback in
 total, each with the plan version that it requested, the actor, the comment ID,

@@ -287,10 +287,12 @@ retained source, new baseline, and previous plan. Propose a narrowly changed pla
 do not approve it. The previous approved plan, `state.amendment.previousPlan`,
 takes precedence over the issue text in `state.amendment.request`, because it
 records decisions that the issue text does not have. `state.revisions` gives
-the feedback of each accepted `/sdlc revise`. Change only the requirements that
-the amendment feedback names, and keep every other requirement ID and text
-byte-for-byte. In `summary`, list each changed, added, or removed requirement
-ID, or state that no requirement changed.
+the feedback of each accepted `/sdlc revise`. The previous approved plan is
+newer than all of that feedback and keeps the decisions of approved amendments,
+which `state.revisions` does not record, so where they conflict, keep the plan.
+Change only the requirements that the amendment feedback names, and keep every
+other requirement ID and text byte-for-byte. In `summary`, list each changed,
+added, or removed requirement ID, or state that no requirement changed.
 If baseline and retained application files conflict, an optional
 `planPolicy.integrationResolutions` may contain exact `path`, `baseSha`,
 `sourceSha`, `targetSha` (Git blob SHAs, null when absent), and `content` (null
@@ -366,7 +368,8 @@ Cite the sources actually consulted. If required information or network access
 is unavailable, report the limitation; do not fabricate research.
 `state.revisions` lists the feedback of each accepted `/sdlc revise`, oldest
 first, with the plan version that it requested. Keep the decisions of earlier
-feedback unless newer feedback or the amendment request changes them.
+feedback unless newer feedback or the amendment request changes them. For an
+amendment, the previous approved plan takes precedence over all of that feedback.
 
 ## Return Contract
 
