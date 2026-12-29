@@ -44,6 +44,13 @@ const failure = (action: () => unknown) => {
   try { action(); } catch (error) { return error; }
   assert.fail('Expected the check to fail');
 };
+// runTestSuite echoes the output of each child process. In CI, the tsc problem matcher of setup-node reads an echoed
+// fixture type error as an error annotation on this repository, so a fixture with type errors runs without the echo.
+const quietly = <T>(action: () => T): T => {
+  const write = process.stdout.write;
+  process.stdout.write = () => true;
+  try { return action(); } finally { process.stdout.write = write; }
+};
 
 test('dependency audit cannot pass, and its findings name the lockfile and each high or critical advisory', () => {
   assert.doesNotThrow(() => validateAudit({ metadata: { vulnerabilities: { high: 0, critical: 0 } } }));
@@ -337,9 +344,9 @@ test('candidate check failures name their causes and only paths that a coding re
     assert.match(added!, /^Test "group > inner # one" failed at test\/new\.test\.ts:3:\d+: inner failure second line$/);
     assert.deepEqual(others, []);
 
-    const typed = failure(() => runTestSuite(project(join(directory, 'typecheck'), { 'test/cut.test.ts': baselineTest,
+    const typed = failure(() => quietly(() => runTestSuite(project(join(directory, 'typecheck'), { 'test/cut.test.ts': baselineTest,
       'src/text/cut.ts': 'export function cut(text: string, max: number): string {\n  const size: number = "x";\n  return text.slice(0, size);\n}\n',
-      'src/main.ts': 'export const flag: boolean = 1;\n' }), policy, join(directory, 'typecheck-reports'), true));
+      'src/main.ts': 'export const flag: boolean = 1;\n' }), policy, join(directory, 'typecheck-reports'), true)));
     assert.ok(typed instanceof ScannerFailure);
     assert.deepEqual(typed.blocker.diagnostics.map(({ ruleId, path, line, message }) => ({ ruleId, path, line, message })), [
       { ruleId: 'typecheck.TS2322', path: undefined, line: undefined,
@@ -350,10 +357,10 @@ test('candidate check failures name their causes and only paths that a coding re
     assert.match(typed.message, /^Candidate typecheck failed with 2 errors\n/);
 
     // Without diagnosis, and for any baseline failure, the cause is not proven and the result stays unstructured.
-    const unproven = failure(() => runTestSuite(join(directory, 'typecheck'), policy, join(directory, 'plain'), false));
+    const unproven = failure(() => quietly(() => runTestSuite(join(directory, 'typecheck'), policy, join(directory, 'plain'), false)));
     assert.ok(!(unproven instanceof ScannerFailure));
-    const broken = failure(() => validateTests(join(directory, 'coverage'), join(directory, 'typecheck'), policy,
-      join(directory, 'broken-reports')));
+    const broken = failure(() => quietly(() => validateTests(join(directory, 'coverage'), join(directory, 'typecheck'), policy,
+      join(directory, 'broken-reports'))));
     assert.ok(!(broken instanceof ScannerFailure));
     assert.match(String(broken), /Baseline tests failed before the candidate ran/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
