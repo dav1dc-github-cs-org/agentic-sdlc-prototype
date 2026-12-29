@@ -4,11 +4,13 @@ import { appendFileSync, closeSync, constants, fstatSync, ftruncateSync, mkdirSy
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { assessChanges, describeCapabilities, validateChanges, type Capabilities } from './changes.ts';
-import { blockerSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Change, type Policy } from './contracts.ts';
+import { assessChanges, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges, type Capabilities } from './changes.ts';
+import { blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change,
+  type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
 import { GitHub } from './github.ts';
-import { activeDecisions, assertJobAuthorization, executionHash, type Lifecycle, type Stage, type TargetRef } from './lifecycle.ts';
+import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type Stage,
+  type TargetRef } from './lifecycle.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory,
   verifyManifest, workerTarget } from './source.ts';
 import { registryPath } from './targets.ts';
@@ -142,9 +144,12 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   if (!record) throw new Error('No registered lifecycle');
   prepareContext(record.state, input);
   const baselineTests = target ? sourceManifest(record.state, target, input, policy) : await github.baselineTests(record.state);
-  const capabilities = describeCapabilities(record.state.job!.stage, policy, baselineTests);
+  const job = record.state.job!;
+  const capabilities = describeCapabilities(job.stage, policy, baselineTests, currentBaselineCoverage(record.state, job.controlSha));
+  // Only a baseline preflight measures coverage, and only of the probed baseline that it scans.
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT,
-    `base_sha=${shaSchema.parse(record.state.baseSha)}\nscan_sha=${record.state.job!.probeSha ?? input.sourceSha}\n`);
+    `base_sha=${shaSchema.parse(record.state.baseSha)}\nscan_sha=${job.probeSha ?? input.sourceSha}\n` +
+    `measure_baseline=${job.purpose === 'baseline_preflight'}\n`);
   const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
   if (record.state.job!.purpose === 'dependency_repair') {
     const changes = dependencyChanges(record.state, policy).filter(change => !record.state.dependencyPatches?.some(patch =>
@@ -202,13 +207,34 @@ function checkPermissions(): void {
   if (!result.allowed) process.exitCode = 1;
 }
 
+type Reporter = 'security' | 'codeql' | 'tests';
+const reporterLabels: Record<Reporter, string> = { security: 'Security scan diagnostics (untrusted scanner data)',
+  codeql: 'CodeQL diagnostics (untrusted scanner data)', tests: 'Test diagnostics (untrusted check data)' };
+
+// A check may request only the recovery that it can prove; any other blocker falls back to the generic one.
+function acceptsBlocker(reporter: Reporter, blocker: Blocker): boolean {
+  if (reporter === 'codeql') return true;
+  const paths = [...blocker.paths, ...blocker.diagnostics.flatMap(item => item.path ? [item.path] : [])];
+  const only = (tool: string) => blocker.diagnostics.length > 0 && blocker.diagnostics.every(item => item.tool === tool);
+  if (blocker.scope !== 'repository') return false;
+  if (reporter === 'tests') {
+    const policy = resolvePolicy(JSON.parse(readFileSync(join(root, '.github/sdlc/policy.json'), 'utf8')));
+    // A test result may request only a coding repair: never maintenance of protected files or immutable tests.
+    return blocker.category === 'candidate_defect' && only('tests') && paths.every(path => isRepairableSourcePath(path, policy));
+  }
+  // An audit names only the lockfile that npm read, and a credential finding only waits for a maintainer.
+  return blocker.category === 'candidate_defect' && only('audit') && paths.length > 0 &&
+      paths.every(path => ['npm-shrinkwrap.json', 'package-lock.json'].includes(path)) ||
+    blocker.category === 'capability_gap' && only('secrets') && paths.every(isSafePath);
+}
+
 function checks(): void {
   const jobId = process.env.SDLC_JOB;
   const inputSha = process.env.SDLC_SOURCE_SHA;
   const stage = process.env.SDLC_STAGE;
   if (!['scan', 'validate', 'integrate'].includes(stage ?? '')) throw new Error('Unexpected check stage');
   const results = JSON.parse(process.env.SDLC_CHECK_RESULTS ?? '{}') as Record<string, {
-    result?: string; outputs?: { diagnostics?: string; blocker?: string; integration_hash?: string };
+    result?: string; outputs?: { diagnostics?: string; blocker?: string; integration_hash?: string; coverage?: string };
   }>;
   // A foreign target's Reader-zone source job fetches its code and computes its integration; nothing else may reach it.
   const target = Boolean(process.env.SDLC_TARGET_ID);
@@ -220,24 +246,45 @@ function checks(): void {
   if (stage === 'integrate' && !failed.length && !/^[a-f0-9]{64}$/.test(integrationHash ?? '')) {
     failed.push(target && results.source?.outputs?.blocker ? 'integration' : 'integration_receipt');
   }
-  const encoded = failed.includes('codeql') ? results.codeql?.outputs?.diagnostics : undefined;
+  // The tests job runs candidate code, which can write that job's outputs; only an ordinary failure may report through them.
+  // A security finding waits for a maintainer, so it precedes a CodeQL repair of a candidate that must change anyway.
+  const reporters: Reporter[] = [];
+  if (stage === 'scan' && results.security?.result === 'failure') reporters.push('security');
+  if (failed.includes('codeql')) reporters.push('codeql');
+  if (stage === 'validate' && results.tests?.result === 'failure') reporters.push('tests');
   let diagnostics = '';
-  if (typeof encoded === 'string' && encoded.length <= 32_000) {
+  for (const reporter of reporters) {
+    const encoded = results[reporter]?.outputs?.diagnostics;
+    if (typeof encoded !== 'string' || encoded.length > 32_000) continue;
     try {
       const parsed = z.string().min(1).max(6000).safeParse(JSON.parse(encoded));
-      if (parsed.success) diagnostics = `\n\nCodeQL diagnostics (untrusted scanner data):\n${parsed.data}`;
-    } catch { diagnostics = ''; }
+      // Two reports share the summary limit.
+      if (parsed.success) diagnostics += `\n\n${reporterLabels[reporter]}:\n${parsed.data.slice(0, 10_000 / reporters.length)}`;
+    } catch { /* Output that is not JSON adds no diagnostics. */ }
   }
-  let blocker;
-  const encodedBlocker = failed.includes('codeql') ? results.codeql?.outputs?.blocker :
-    failed.includes('integration') ? results[integrationJob]?.outputs?.blocker : undefined;
-  if (encodedBlocker && encodedBlocker.length <= 32000) {
-    try { blocker = blockerSchema.parse(JSON.parse(encodedBlocker)); } catch { blocker = undefined; }
+  const decode = (encoded: string | undefined) => {
+    if (!encoded || encoded.length > 32_000) return undefined;
+    try { return blockerSchema.parse(JSON.parse(encoded)); } catch { return undefined; }
+  };
+  let blocker: Blocker | undefined;
+  for (const reporter of reporters) {
+    const reported = decode(results[reporter]?.outputs?.blocker);
+    if (reported && acceptsBlocker(reporter, reported)) {
+      blocker = reported;
+      break;
+    }
   }
+  if (!blocker && failed.includes('integration')) blocker = decode(results[integrationJob]?.outputs?.blocker);
   if (failed.length && !blocker) blocker = { category: 'incomplete_work' as const, scope: 'repository' as const, paths: [],
     constraint: 'Required deterministic checks have not completed successfully', diagnostics: failed.map(name => ({
       tool: 'platform' as const, message: `${name}: ${results[name]?.result ?? 'missing'}` })),
     remedies: ['Inspect the failed check and retry only within the bounded recovery budget'] };
+  // The optional coverage job runs only baseline code. Its numbers are agent context: they never decide this result.
+  let baselineCoverage: z.infer<typeof coverageNumbersSchema> | undefined;
+  const measured = results.coverage?.outputs?.coverage;
+  if (stage === 'scan' && !failed.length && results.coverage?.result === 'success' && measured && measured.length <= 200) {
+    try { baselineCoverage = coverageNumbersSchema.parse(JSON.parse(measured)); } catch { /* Malformed numbers add no context. */ }
+  }
   const url = `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   const report = reportSchema.parse({ jobId, inputSha,
     outcome: failed.length ? 'changes_requested' : 'pass',
@@ -246,6 +293,7 @@ function checks(): void {
         stage === 'integrate' ? 'Approved baseline and retained feature trees were integrated without overlapping changes.' :
         'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.',
     ...(blocker ? { blocker } : {}), ...(stage === 'integrate' && !failed.length ? { integrationHash } : {}),
+    ...(baselineCoverage ? { baselineCoverage } : {}),
     changes: [],
   });
   mkdirSync('.sdlc-output', { recursive: true });

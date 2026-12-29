@@ -130,7 +130,13 @@ must use the supported Node.js and TypeScript stack and fit this repository's
 policy, every locked package must download from GitHub-hosted runners without
 credentials, `.gitignore` must ignore the output of the target's checks, the
 source bundle must stay under 256 MiB, and CodeQL licensing must cover scanning
-it here. Then review the target's own workflows against
+it here. The coverage gate uses this repository's trusted c8 configuration
+over `policy.sourcePaths`, not the target's scripts or thresholds, so a passing
+target `npm run verify` does not prove that `validate` passes. A new
+coverage-ignore hint, such as `/* c8 ignore next */`, fails the gate; hints
+already on the default branch stay allowed. A test that changes or deletes a
+file that `policy.sourcePaths` selects also fails the gate. Then review the
+target's own workflows against
 [Target CI](operations.md#target-ci), because pipeline pushes and pull requests
 trigger them.
 

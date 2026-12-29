@@ -1,7 +1,7 @@
-import { isProtectedPath, isTestPath, validateChanges } from './changes.ts';
-import type { Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
-import { approvePlan, digest, type Approval } from './domain.ts';
-import { assertApproved, nextTask, type Job, type Lifecycle, type Task } from './lifecycle.ts';
+import { isProtectedPath, isSafePath, isTestPath, validateChanges } from './changes.ts';
+import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
+import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
+import { assertApproved, nextTask, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
 
 export function previousPlanVersion(state: Lifecycle): number {
   return Math.max(state.planVersion ?? 0, state.plan?.version ?? 0, ...(state.amendmentHistory ?? []).map(item => item.version));
@@ -118,27 +118,124 @@ export function assertIntegration(state: Lifecycle): void {
       state.approval!.commentId !== amendment.approval?.commentId) throw new Error('Integration lacks an exact approved amendment');
 }
 
+const shapeFields = ['title', 'description', 'acceptance', 'dependsOn', 'requirementIds'] as const;
+const listed = (ids: string[]) => ids.length > 10 ? `${ids.slice(0, 10).join(', ')} and ${ids.length - 10} more` : ids.join(', ');
+const code = (id: string) => `\`${id}\``;
+type Dropped = NonNullable<Lifecycle['retention']>['dropped'];
+
+// Why the work of a completed task cannot count under the current plan, or undefined when it can. A task keeps its
+// work while each requirement that it names keeps its text; a task that names none needs the same requirement set.
+export function requirementChange(task: Task, previous: Plan | undefined, current: Plan | undefined): string | undefined {
+  const before = new Map((previous?.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  const after = new Map((current?.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  if (!before.size || !after.size) return 'no structured requirements to compare';
+  const ids = task.requirementIds?.length ? task.requirementIds : [...new Set([...before.keys(), ...after.keys()])].sort();
+  const changed = ids.filter(id => !before.has(id) || before.get(id) !== after.get(id));
+  return changed.length ? `requirements changed: ${listed(changed)}` : undefined;
+}
+
+// The retention rule after an integrated amendment. The amendment comment applies it to exact copies as a preview.
+export function keepCompletedTasks(previous: Task[], proposed: Task[], previousPlan: Plan, plan: Plan | undefined):
+  { tasks: Task[]; kept: string[]; dropped: Dropped } {
+  const completed = previous.filter(item => item.completed);
+  const reasons = new Map(completed.map(earlier => {
+    const task = proposed.find(item => item.id === earlier.id);
+    if (!task) return [earlier.id, ['no task with this ID']];
+    const fields = shapeFields.filter(field => digest(earlier[field] ?? null) !== digest(task[field] ?? null));
+    const requirements = requirementChange(earlier, previousPlan, plan);
+    return [earlier.id, [...fields.length ? [`different ${fields.join(', ')}`] : [], ...requirements ? [requirements] : []]];
+  }));
+  const tasks = proposed.map(task => {
+    const earlier = completed.find(item => item.id === task.id);
+    return earlier && !reasons.get(task.id)!.length
+      ? { ...task, completed: true, ...(earlier.issueNumber ? { issueNumber: earlier.issueNumber } : {}) } : task;
+  });
+  for (let iteration = 0; iteration < tasks.length; iteration += 1) for (const task of tasks) {
+    const dependency = task.completed ? task.dependsOn.find(id => !tasks.some(item => item.id === id && item.completed)) : undefined;
+    if (dependency) {
+      task.completed = false;
+      reasons.get(task.id)!.push(`dependency ${dependency} is not complete`);
+    }
+  }
+  return { tasks, kept: tasks.filter(task => task.completed).map(task => task.id),
+    dropped: completed.flatMap(earlier => reasons.get(earlier.id)!.length ? [{ id: earlier.id, reasons: reasons.get(earlier.id)! }] : []) };
+}
+
+export function describeRetention(kept: string[], dropped: Dropped): string {
+  return `${kept.length} of ${kept.length + dropped.length} completed tasks` + (kept.length ? `: ${kept.map(code).join(', ')}.` : '.') +
+    (dropped.length ? ` Not kept: ${dropped.map(item => `${code(item.id)} (${item.reasons.join('; ')})`).join(', ')}.` : '');
+}
+
 export function retainCompletedTasks(state: Lifecycle, tasks: Task[]): Task[] {
   const amendment = state.amendment;
   if (!amendment || amendment.status !== 'integrated') return tasks;
-  const previousRequirements = amendment.previousPlan.policy?.requirements;
-  const sameRequirements = state.plan?.policy?.requirements?.length && previousRequirements?.length &&
-    digest(state.plan.policy.requirements) === digest(previousRequirements);
-  const taskShape = (task: Task) => ({ id: task.id, title: task.title, description: task.description,
-    acceptance: task.acceptance, dependsOn: task.dependsOn, requirementIds: task.requirementIds });
-  const retained = tasks.map(task => {
-    const previous = sameRequirements && amendment.tasks.find(item => item.completed && digest(taskShape(item)) === digest(taskShape(task)));
-    return previous ? { ...task, completed: true, ...(previous.issueNumber ? { issueNumber: previous.issueNumber } : {}) } : task;
-  });
-  for (let iteration = 0; iteration < retained.length; iteration += 1) for (const task of retained) {
-    if (task.completed && task.dependsOn.some(id => !retained.some(dependency => dependency.id === id && dependency.completed))) {
-      task.completed = false;
-    }
-  }
+  const result = keepCompletedTasks(amendment.tasks, tasks, amendment.previousPlan, state.plan);
+  state.retention = amendment.tasks.some(task => task.completed)
+    ? { version: state.plan!.version, kept: result.kept, dropped: result.dropped } : undefined;
   state.retiredTasks.push(...amendment.tasks.flatMap(task => task.issueNumber &&
-    !retained.some(item => item.issueNumber === task.issueNumber) ? [task.issueNumber] : []));
+    !result.tasks.some(item => item.issueNumber === task.issueNumber) ? [task.issueNumber] : []));
   state.amendment = undefined;
-  return retained;
+  return result.tasks;
+}
+
+// A JSON string that also escapes every other control, format, separator, or default-ignorable character except the
+// space, so that whitespace and invisible characters show and no text can start a new diff line.
+const quoted = (value: string) => JSON.stringify(value).replace(/[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}]/gu,
+  char => char === ' ' ? char : char.split('').map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
+
+// Display only: the approver sees each changed requirement and plan-policy field, and which completed tasks can keep
+// their work. The hash rules do not change. The diff is bounded so that the whole comment stays within GitHub's limit.
+export function describeAmendment(amendment: Amendment): string {
+  const previous = amendment.previousPlan;
+  const plan = amendment.plan!;
+  const before = new Map((previous.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  const after = new Map((plan.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  const ids = [...new Set([...before.keys(), ...after.keys()])].sort();
+  const differs = ids.filter(id => before.get(id) !== after.get(id));
+  const sections = [`### Changes from approved plan v${previous.version}`];
+  if (!ids.length) sections.push('Neither plan has structured requirements.');
+  else if (!differs.length) sections.push('No requirement changes.');
+  else {
+    const groups = [['added', differs.filter(id => !before.has(id))], ['removed', differs.filter(id => !after.has(id))],
+      ['changed', differs.filter(id => before.has(id) && after.has(id))]] as const;
+    sections.push(`Requirement changes: ${groups.filter(([, group]) => group.length).map(([label, group]) => `${label} ${listed(group)}`)
+      .join('; ')}.`);
+    let diff = '';
+    let omitted = 0;
+    for (const id of differs) {
+      const lines = [...before.has(id) ? [`-${id}: ${quoted(before.get(id)!)}`] : [], ...after.has(id) ? [`+${id}: ${quoted(after.get(id)!)}`] : []];
+      if (omitted || diff.length + lines.join('\n').length + 1 > 8000) omitted += 1;
+      else diff += `${diff ? '\n' : ''}${lines.join('\n')}`;
+    }
+    const fence = '`'.repeat(Math.max(3, ...[...diff.matchAll(/`+/g)].map(match => match[0].length + 1)));
+    if (diff) sections.push(`${fence}diff\n${diff}\n${fence}`);
+    if (omitted) sections.push(`${omitted} ${diff ? 'more ' : ''}changed ${omitted === 1 ? 'requirement is' : 'requirements are'} not shown.`);
+  }
+  type Field = keyof NonNullable<Plan['policy']>;
+  const fields = [...new Set([...Object.keys(previous.policy ?? {}), ...Object.keys(plan.policy ?? {})] as Field[])]
+    .filter(field => field !== 'requirements' && digest(previous.policy?.[field] ?? null) !== digest(plan.policy?.[field] ?? null)).sort()
+    .map(field => {
+      const [earlier, proposed] = [previous.policy?.[field], plan.policy?.[field]];
+      return typeof earlier === 'object' || typeof proposed === 'object' ? code(field) : `${code(field)} (${earlier ?? 'absent'} to ${proposed ?? 'absent'})`;
+    });
+  sections.push(fields.length ? `Changed plan policy fields: ${fields.join(', ')}. The permissions above show the proposed values.`
+    : 'No other plan policy changes.');
+  if (amendment.tasks.some(task => task.completed)) {
+    const copies = amendment.tasks.map(task => ({ id: task.id, title: task.title, description: task.description,
+      acceptance: task.acceptance, dependsOn: task.dependsOn, ...(task.requirementIds ? { requirementIds: task.requirementIds } : {}),
+      completed: false }));
+    const result = keepCompletedTasks(amendment.tasks, copies, previous, plan);
+    sections.push(`If decomposition copies each completed task unchanged, the controller keeps ${describeRetention(result.kept, result.dropped)} ` +
+      'Decomposition after integration decides, and the issue status then shows the result.');
+  } else sections.push('No task is complete, so each task runs after integration.');
+  return sections.join('\n\n');
+}
+
+// Each accepted revision, newest kept within the size budget of the feedback field.
+export function recordRevision(history: Revision[] | undefined, revision: Revision): Revision[] {
+  const revisions = [...history ?? [], revision];
+  while (revisions.length > 20 || revisions.reduce((total, item) => total + item.feedback.length, 0) > 24000) revisions.shift();
+  return revisions;
 }
 
 export function splitTask(state: Lifecycle, job: Job, steps: NonNullable<Report['split']>): void {
@@ -167,8 +264,7 @@ export function validateRequirementCoverage(tasks: Task[], state: Lifecycle): vo
 
 export function resolveBlocker(blocker: Blocker, policy: Policy, baselineTests: readonly string[]): Blocker {
   const paths = [...new Set([...blocker.paths, ...blocker.diagnostics.flatMap(item => item.path ? [item.path] : [])])].sort();
-  if (paths.some(path => !/^[a-zA-Z0-9_./-]+$/.test(path) || path.startsWith('/') ||
-      path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))) {
+  if (paths.some(path => !isSafePath(path))) {
     return { ...blocker, paths, category: 'unsafe_output', scope: 'repository' };
   }
   if (blocker.category === 'unsafe_output') return { ...blocker, paths, scope: 'repository' };
@@ -223,11 +319,16 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
     splitTask(state, job, report.split);
     recovery.action = 'split';
   }
+  // A dependency alternative or a probed commit changes the staged bytes without a new source, so the key binds both.
   const actionKey = digest({ inputSha: job.inputSha, controlSha: job.controlSha, planHash: job.planHash,
-    action: recovery.action, changes: report.changes });
+    executionHash: job.executionHash, probeSha: job.probeSha, action: recovery.action, changes: report.changes });
   const automatic = ['retry', 'repair', 'continue', 'split'].includes(recovery.action);
+  // Deterministic checks give the same result for the same input, so neither a repair nor a check rerun may repeat one.
+  const deterministic = recovery.action === 'repair' ||
+    recovery.action === 'continue' && ['scan', 'validate', 'integrate'].includes(job.stage);
   if (automatic && (recovery.attempts >= policy.maxJobAttempts ||
-      recovery.action === 'repair' && (recovery.attemptedKeys.includes(actionKey) || state.repairs >= policy.maxRepairs))) {
+      deterministic && recovery.attemptedKeys.includes(actionKey) ||
+      recovery.action === 'repair' && state.repairs >= policy.maxRepairs)) {
     recovery.status = 'exhausted';
   } else if (automatic) {
     recovery.status = 'active';

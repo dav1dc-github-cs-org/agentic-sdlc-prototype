@@ -9,7 +9,7 @@ import { policySchema } from '../src/contracts.ts';
 import { createLifecycle, executionHash, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { describeCapabilities } from '../src/changes.ts';
-import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
+import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
@@ -112,7 +112,7 @@ globalThis.fetch = async (input, init) => {
     const capabilities = describeCapabilities('code', policy, ['test/existing.test.ts']);
     assert.deepEqual(JSON.parse(readFileSync(join(valid.workspace, '.sdlc-context.json'), 'utf8')),
       { state, policy, capabilities, decisions });
-    assert.equal(readFileSync(valid.output, 'utf8'), `base_sha=${state.baseSha}\nscan_sha=${state.headSha}\n`);
+    assert.equal(readFileSync(valid.output, 'utf8'), `base_sha=${state.baseSha}\nscan_sha=${state.headSha}\nmeasure_baseline=false\n`);
     assert.equal(JSON.parse(readFileSync(join(valid.workspace, '.sdlc-output/result.json'), 'utf8')).outcome, 'blocked');
     for (const [path, allowed] of [['test/feature/new.test.ts', true], ['test/existing.test.ts', false], ['src/controller.ts', false]] as const) {
       const checked = spawnSync(process.execPath, [script, 'check', path], {
@@ -138,6 +138,28 @@ globalThis.fetch = async (input, init) => {
     assert.equal(configured.result.status, 0, configured.result.stderr);
     assert.deepEqual(JSON.parse(readFileSync(join(configured.workspace, '.sdlc-context.json'), 'utf8')),
       { state, policy: { ...policy, maxJobCredits: 500 }, capabilities, decisions });
+
+    // Agents get baseline numbers only while they describe the current base under the job's trusted revision.
+    const gate = { sourcePaths: policy.sourcePaths, minimum: { lines: policy.coverage.lines, branches: policy.coverage.branches },
+      maxDrop: policy.coverage.maxDrop };
+    assert.deepEqual(capabilities.coverage, gate);
+    const measuredState = { ...state, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha, controlSha: job.controlSha } };
+    const measured = execute('measured', measuredState);
+    assert.equal(measured.result.status, 0, measured.result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(join(measured.workspace, '.sdlc-context.json'), 'utf8')).capabilities.coverage,
+      { ...gate, baseline: { lines: 97.5, branches: 90, sha: state.baseSha } });
+    for (const [name, binding] of [['moved-base', { baseSha: 'e'.repeat(40) }], ['other-harness', { controlSha: 'f'.repeat(40) }]] as const) {
+      const stale = execute(name, { ...measuredState, baselineCoverage: { ...measuredState.baselineCoverage, ...binding } });
+      assert.equal(stale.result.status, 0, stale.result.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(join(stale.workspace, '.sdlc-context.json'), 'utf8')).capabilities, capabilities);
+    }
+    // Only a baseline preflight asks the checks workflow to measure, and only the commit that it probes.
+    const preflightState = createLifecycle(123, 'requester', 'Feature', sourceSha);
+    enterPreflight(preflightState, 'baseline', 'researching');
+    const probe = startJob(preflightState, 'scan', '2026-09-08T12:00:00Z');
+    const preflight = execute('preflight', preflightState, { SDLC_JOB: probe.id, SDLC_STAGE: 'scan' });
+    assert.equal(preflight.result.status, 0, preflight.result.stderr);
+    assert.equal(readFileSync(preflight.output, 'utf8'), `base_sha=${sourceSha}\nscan_sha=${probe.probeSha}\nmeasure_baseline=true\n`);
     const invalidLimit = execute('invalid-limit', state, { SDLC_AIC_CREDIT_LIMIT: '0' });
     assert.notEqual(invalidLimit.result.status, 0);
     assert.match(invalidLimit.result.stderr, /SDLC_AIC_CREDIT_LIMIT/);
@@ -351,7 +373,7 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
   const script = resolve('src/worker.ts');
   try {
     const execute = (stage: string, results: Record<string, { result: string; outputs?: {
-      diagnostics?: string; integration_hash?: string; blocker?: string;
+      diagnostics?: string; integration_hash?: string; blocker?: string; coverage?: string;
     } }>) => {
       execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
         ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: stage,
@@ -383,6 +405,20 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
     } }), execute('scan', good));
     assert.equal(execute('validate', { prepare: { result: 'success' }, tests: { result: 'success' } }).outcome, 'pass');
     assert.equal(execute('validate', {}).outcome, 'changes_requested');
+    // Baseline numbers come only from a successful coverage job in a passing scan, and they never decide the result.
+    const numbers = { lines: 97.5, branches: 90 };
+    const measured = { result: 'success', outputs: { coverage: JSON.stringify(numbers) } };
+    assert.deepEqual(execute('scan', { ...good, coverage: measured }), { ...execute('scan', good), baselineCoverage: numbers });
+    assert.deepEqual(execute('scan', { ...good, coverage: { result: 'failure' } }), execute('scan', good));
+    for (const results of [{ ...good, coverage: { ...measured, result: 'failure' } }, { ...good, security: { result: 'failure' }, coverage: measured },
+      { ...good, coverage: { result: 'success', outputs: { coverage: JSON.stringify({ ...numbers, lines: 101 }) } } },
+      { ...good, coverage: { result: 'success', outputs: { coverage: JSON.stringify({ ...numbers, extra: 1 }) } } },
+      { ...good, coverage: { result: 'success', outputs: { coverage: '{' } } },
+      { ...good, coverage: { result: 'success', outputs: { coverage: JSON.stringify(numbers).padEnd(201) } } }]) {
+      assert.equal(execute('scan', results).baselineCoverage, undefined);
+    }
+    assert.equal(execute('validate', { prepare: { result: 'success' }, tests: { result: 'success' }, coverage: measured })
+      .baselineCoverage, undefined);
     const integrated = { prepare: { result: 'success' }, integration: { result: 'success', outputs: { integration_hash: 'a'.repeat(64) } } };
     assert.equal(execute('integrate', integrated).outcome, 'pass');
     assert.equal(execute('integrate', { ...integrated, integration: { result: 'success' } }).outcome, 'changes_requested');
@@ -391,5 +427,104 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
     assert.deepEqual(execute('integrate', { ...integrated, integration: {
       result: 'failure', outputs: { blocker: JSON.stringify(blocked) },
     } }).blocker, blocked);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a failed test check can request only a coding repair through its untrusted outputs', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-test-result-'));
+  const script = resolve('src/worker.ts');
+  try {
+    const execute = (tests: { result: string; outputs?: { diagnostics?: string; blocker?: string } }) => {
+      execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
+        ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: 'validate',
+        SDLC_CHECK_RESULTS: JSON.stringify({ prepare: { result: 'success' }, tests }), GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '1',
+      } });
+      return JSON.parse(readFileSync(join(directory, '.sdlc-output/result.json'), 'utf8'));
+    };
+    const diagnostic = { tool: 'tests', ruleId: 'coverage.branches', path: 'src/text/cut.ts', line: 5,
+      message: 'branches coverage regressed from 100% to 87.5% (maximum drop 0 points)' };
+    const blocker = { category: 'candidate_defect', scope: 'repository', paths: ['src/text/cut.ts'],
+      constraint: 'Coverage policy', diagnostics: [diagnostic], remedies: ['Add tests for the uncovered branch'] };
+    const outputs = { diagnostics: JSON.stringify(`Candidate coverage failed\n${diagnostic.message}`), blocker: JSON.stringify(blocker) };
+    const accepted = execute({ result: 'failure', outputs });
+    assert.equal(accepted.outcome, 'changes_requested');
+    assert.deepEqual(accepted.blocker, blocker);
+    assert.ok(accepted.summary.endsWith(`Test diagnostics (untrusted check data):\nCandidate coverage failed\n${diagnostic.message}`));
+    const generic = execute({ result: 'failure' }).blocker;
+    assert.equal(generic.category, 'incomplete_work');
+    assert.deepEqual(generic.diagnostics, [{ tool: 'platform', message: 'tests: failure' }]);
+    for (const forged of [
+      { ...blocker, category: 'baseline_defect' }, { ...blocker, scope: 'task' }, { ...blocker, diagnostics: [] },
+      { ...blocker, diagnostics: [{ ...diagnostic, tool: 'codeql' }] },
+      { ...blocker, paths: ['test/existing.test.ts'] }, { ...blocker, paths: ['src/controller.ts'] },
+      { ...blocker, diagnostics: [{ ...diagnostic, path: '.github/workflows/ci.yml' }] },
+      { ...blocker, diagnostics: [{ ...diagnostic, path: '../outside.ts' }] },
+    ]) {
+      assert.deepEqual(execute({ result: 'failure', outputs: { ...outputs, blocker: JSON.stringify(forged) } }).blocker, generic);
+    }
+    assert.deepEqual(execute({ result: 'failure', outputs: { ...outputs, blocker: '{' } }).blocker, generic);
+    const cancelled = execute({ result: 'cancelled', outputs });
+    assert.deepEqual(cancelled.blocker.diagnostics, [{ tool: 'platform', message: 'tests: cancelled' }]);
+    assert.doesNotMatch(cancelled.summary, /Test diagnostics/);
+    assert.equal(execute({ result: 'success', outputs }).outcome, 'pass');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a failed security check requests only lockfile maintenance or a maintainer credential fix', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-security-result-'));
+  const script = resolve('src/worker.ts');
+  type Check = { result: string; outputs?: { diagnostics?: string; blocker?: string } };
+  try {
+    const execute = (security: Check, codeql: Check = { result: 'success' }) => {
+      execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
+        ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: 'scan', GITHUB_REPOSITORY: 'owner/repo',
+        SDLC_CHECK_RESULTS: JSON.stringify({ prepare: { result: 'success' }, codeql, security }), GITHUB_RUN_ID: '1',
+      } });
+      return JSON.parse(readFileSync(join(directory, '.sdlc-output/result.json'), 'utf8'));
+    };
+    const report = (blocker: object, text: string) => ({ result: 'failure',
+      outputs: { diagnostics: JSON.stringify(text), blocker: JSON.stringify(blocker) } });
+    const advisory = { tool: 'audit', ruleId: 'GHSA-ghv9-86vm-4v8m', path: 'package-lock.json',
+      message: 'critical GHSA-ghv9-86vm-4v8m in cross-spawn >=7.0.0 <7.1.0 at node_modules/cross-spawn: Command injection' };
+    const audit = { category: 'candidate_defect', scope: 'repository', paths: ['package-lock.json'],
+      constraint: 'The dependency audit must find no high or critical vulnerabilities', diagnostics: [advisory],
+      remedies: ['Update the vulnerable packages in the lockfile to fixed versions'] };
+    const credential = { tool: 'secrets', ruleId: 'github-pat', path: 'src/config.ts', line: 3,
+      message: 'Potential github-pat credential at src/config.ts:3' };
+    const secret = { category: 'capability_gap', scope: 'repository', paths: ['src/config.ts'],
+      constraint: 'Secret scanning must find no credentials in the scanned source', diagnostics: [credential],
+      remedies: ['Revoke or rotate each exposed credential'] };
+
+    const audited = execute(report(audit, `Dependency audit found 1 package\n${advisory.message}`));
+    assert.deepEqual(audited.blocker, audit);
+    assert.ok(audited.summary.endsWith(`Security scan diagnostics (untrusted scanner data):\nDependency audit found 1 package\n${advisory.message}`));
+    const shrinkwrap = { ...audit, paths: ['npm-shrinkwrap.json'], diagnostics: [{ ...advisory, path: 'npm-shrinkwrap.json' }] };
+    assert.deepEqual(execute(report(shrinkwrap, 'Audit')).blocker, shrinkwrap);
+    assert.deepEqual(execute(report(secret, credential.message)).blocker, secret);
+
+    // When both scanners fail, the finding that needs a maintainer comes first and both reports share the summary limit.
+    const codeqlBlocker = { category: 'candidate_defect', scope: 'repository', paths: ['src/feature.ts'], constraint: 'CodeQL policy',
+      diagnostics: [{ tool: 'codeql', path: 'src/feature.ts', message: 'js/sql-injection at src/feature.ts:4' }], remedies: ['Repair'] };
+    const codeql = report(codeqlBlocker, 'CodeQL found 1 blocking or unclassified findings');
+    const both = execute(report(secret, 'x'.repeat(6000)), codeql);
+    assert.deepEqual(both.blocker, secret);
+    assert.match(both.summary, /Security scan diagnostics \(untrusted scanner data\):\nx{5000}\n\nCodeQL diagnostics \(untrusted scanner data\):\nCodeQL found/);
+
+    const generic = execute({ result: 'failure' }).blocker;
+    assert.deepEqual(generic.diagnostics, [{ tool: 'platform', message: 'security: failure' }]);
+    for (const forged of [
+      { ...audit, category: 'baseline_defect' }, { ...audit, scope: 'task' }, { ...audit, diagnostics: [] },
+      { ...audit, paths: ['src/controller.ts'] }, { ...audit, paths: [], diagnostics: [{ ...advisory, path: undefined }] },
+      { ...audit, diagnostics: [{ ...advisory, tool: 'codeql' }] }, { ...secret, category: 'candidate_defect' },
+      { ...secret, category: 'baseline_defect' }, { ...secret, paths: ['../outside.ts'] },
+      { ...secret, diagnostics: [{ ...credential, tool: 'audit' }] },
+    ]) {
+      assert.deepEqual(execute(report(forged, 'Forged')).blocker, generic);
+    }
+    assert.deepEqual(execute(report({ ...secret, category: 'candidate_defect' }, 'Forged'), codeql).blocker, codeqlBlocker);
+    assert.deepEqual(execute({ result: 'failure', outputs: { blocker: JSON.stringify(audit).padEnd(32_001) } }).blocker, generic);
+    const cancelled = execute({ ...report(audit, 'Audit'), result: 'cancelled' });
+    assert.deepEqual(cancelled.blocker.diagnostics, [{ tool: 'platform', message: 'security: cancelled' }]);
+    assert.doesNotMatch(cancelled.summary, /Security scan diagnostics/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

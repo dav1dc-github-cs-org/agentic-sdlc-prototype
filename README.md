@@ -14,7 +14,7 @@ projects, not a production-ready guarantee of correct or secure AI output.
 
 ```mermaid
 flowchart TD
-  issue[Trusted issue label] --> preflight[Baseline scanner preflight]
+  issue[Trusted issue label] --> preflight[Baseline scanner preflight and coverage measurement]
   preflight --> research[Research and proposed plan]
   research --> dependencies[Preflight declared dependencies when needed]
   dependencies --> approval{Requester approval}
@@ -30,7 +30,7 @@ flowchart TD
   scans --> security[Independent security agent]
   security --> testing[Independent testing agent]
   testing -->|Tests changed| scans
-  testing -->|No changes| validation[Execute tests and compare coverage]
+  testing -->|No changes| validation[Check coverage hints, execute tests, and compare coverage]
   security -->|Tests already prepared| validation
   validation --> documentation[Documentation agent]
   documentation -->|Docs changed| scans
@@ -45,6 +45,7 @@ flowchart TD
   review -->|Findings| recovery
   coding -->|Incomplete work or conflict| recovery
   preflight -->|Baseline defect| maintenance[Prepare a maintainer repair proposal]
+  preflight -->|"Secret finding or other prerequisite"| blocked
   recovery -->|"Permitted coding repair"| coding
   recovery -->|"Permitted retry or continuation"| continuation[Resume the registered stage]
   recovery -->|"Eligible approval conflict with an approved plan"| amendment[Propose scoped amendment]
@@ -69,8 +70,12 @@ The original issue remains the epic. Task issues stay open until the final PR
 merges; the controller's issue status comment records implementation progress.
 A full revision starts over from the current default branch. A scoped amendment
 instead retains implemented source, integrates an explicitly approved baseline,
-and retains task completion only when structured requirements and task definitions
-are unchanged. Both paths invalidate old gate evidence and retain cost history.
+and retains the completion of each task that decomposition copies unchanged and
+whose own requirements keep their text. Its proposal comment shows each
+requirement change against the approved plan and previews which completed tasks
+keep their work. The issue status lists the kept tasks
+and why each other completed task runs again. Both paths invalidate old gate
+evidence and retain cost history.
 
 ## Start Here
 
@@ -136,6 +141,12 @@ To change the approach, post a new comment:
 ```
 
 Only standalone commands in new, unedited human comments are accepted.
+When the requester or a writer posts a comment that starts with `/sdlc` but
+matches no command form, the controller replies once with the correct form and
+records the comment. Edited comments are not read, so post the corrected command
+as a new comment. A malformed command from any other account gets no reply. The
+status comment's `Controls:` line lists only the commands that the current state
+accepts.
 Ordinary discussion does not grant approval. An approval binds to the stored
 plan hash, not an editable issue comment. Editing the original issue after
 planning stops execution until the request is replanned.
@@ -164,14 +175,17 @@ and unsafe output. The controller verifies path authority, records attempted
 remedies, and uses bounded backoff, targeted repair, checkpoint continuation,
 an approved delegated decision, or an explicit human approval path. Unrelated
 ready tasks can continue after a task-local block, but not a repository-wide
-trust failure. Repeated identical deterministic repairs stop spending budget.
+trust failure. Repeated identical deterministic repairs and check reruns stop
+spending budget.
 
 A `capability_gap` means a required tool, permission, or protected-path access
 is unavailable. It remains a maintainer prerequisite even if the report names
 protected files; it is never converted into a trusted-baseline repair. After a
 maintainer supplies the prerequisite, use `/sdlc amend ...` or `/sdlc revise ...`
 as appropriate. This avoids asking an agent to repair the controller or its
-trusted harness.
+trusted harness. A secret-scan finding is also a `capability_gap`, unless every
+finding of the scan is only in staged dependency files. No agent receives it as
+a repair.
 
 Workers use the same path checker as publication. Their context names the actual
 immutable baseline tests, and `node control/src/worker.ts check <path>...` checks
@@ -233,7 +247,7 @@ compiler upgrades require deliberate review and validation.
 | [Dependencies](src/dependencies.ts) | Pinned artifact preflight, alternatives, integrity and patch provenance |
 | [GitHub adapter](src/github.ts) | Compare-and-swap state, task links, authenticated run discovery, restricted publishing |
 | [Worker](src/worker.ts) | Validate registered jobs and package bounded proposals |
-| [Validation](src/validate.ts) | Actual tests, coverage comparison, scanner-result enforcement |
+| [Validation](src/validate.ts) | Actual tests, coverage comparison, coverage-ignore hint check, baseline coverage measurement, scanner-result enforcement, proven-failure diagnostics |
 | [Policy](.github/sdlc/policy.json) | File restrictions, test discovery, thresholds, and execution budgets |
 | [Targets](src/targets.ts) | Foreign target registry, binding checks, and target-qualified run identity |
 | [Reconcile](src/reconcile.ts) | Issue and target selection, per-target failure isolation, stale-run rejection |
@@ -375,7 +389,15 @@ Failed CodeQL gates include bounded rule, file, line, and severity diagnostics
 in repair feedback when available, alongside the workflow evidence link. These
 diagnostics are untrusted context, not permission to suppress a finding or pass
 a failed check. See [Blocked Scan Repairs](docs/operations.md#blocked-scan-repairs)
-before retrying a blocked lifecycle.
+before retrying a blocked lifecycle. A failed dependency audit names the
+lockfile and each high or critical advisory. The policy protects lockfiles, so
+the controller asks for baseline maintenance and does not rerun the audit. A
+secret finding names the rule, file, and line, never the secret, and waits for a
+maintainer. A failed `validate` gate reports the candidate's type errors,
+failing tests, or uncovered files, lines, and percentages in the same way, as a
+coding repair request. A baseline failure,
+timeout, or unexplained failure is not classified and reruns the same input only
+once. See [Blocked Validation Repairs](docs/operations.md#blocked-validation-repairs).
 Agent-authored plan and evidence text has GitHub closing keywords neutralized
 before publication, so only the controller-authored epic reference can close an
 issue when the PR merges.
@@ -383,7 +405,8 @@ issue when the PR merges.
 ## Bounds and Limitations
 
 - Six tasks, up to twelve approved execution steps per task, two automatic
- repair rounds, two attempts per recovery category and task/step, and
+ repair rounds, two attempts per recovery category and task/step (one rerun
+ of an identical check input), and
  forty total jobs per lifecycle by default. Manual retry does not reset the
  total job budget.
 - Each agent execution has a 30-minute timeout. The per-inference-job AI credit
@@ -392,6 +415,10 @@ issue when the PR merges.
  additional. Configure organization spending controls as well.
 - Coverage must reach 80% lines and 70% branches, with no drop from the baseline.
  Coverage is a minimum signal, not a substitute for meaningful assertions.
+ A coverage-ignore hint that hides a line that the baseline does not hide fails
+ validation, and so does a test that changes or deletes a measured source file.
+ Agents receive these gate rules, and the baseline percentages when
+ a baseline preflight measured them, as context only; `validate` measures again.
 - Existing baseline test files and automation policy are immutable to agents.
  In this repository, top-level controller source files are also protected.
  To adapt the pipeline to an application, review the source/test paths and

@@ -354,7 +354,8 @@ test('invalid or mismatched legacy records stop the real controller before any w
     });
     await assert.rejects(new Controller(new GitHub('owner/repo', policy, 'sdlc[bot]', client), policy).tick(123),
       /spend|schemaVersion|Unrecognized key|identity/);
-    assert.deepEqual(requests, ['GET /repos/owner/repo/issues/123', 'GET /repos/owner/repo/contents/issues/123.json']);
+    // State is read first, so an invalid record stops the tick before the issue read.
+    assert.deepEqual(requests, ['GET /repos/owner/repo/contents/issues/123.json']);
     assert.equal(JSON.stringify(stored), serialized);
   }
 });
@@ -383,7 +384,7 @@ test('denied or conflicting migration writes stop the real controller before PR 
     await assert.rejects(new Controller(new GitHub('owner/repo', policy, 'sdlc[bot]', client), policy).tick(123),
       error => error instanceof Error && 'status' in error && error.status === status);
     assert.deepEqual(requests, [
-      'GET /repos/owner/repo/issues/123', 'GET /repos/owner/repo/contents/issues/123.json',
+      'GET /repos/owner/repo/contents/issues/123.json',
       'GET /repos/owner/repo/git/ref/heads/sdlc-state', 'PUT /repos/owner/repo/contents/issues/123.json',
     ]);
     assert.equal(JSON.stringify(state), serialized);

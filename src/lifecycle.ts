@@ -87,6 +87,9 @@ export interface Evidence {
 
 export interface TargetRef { id: number; repository: string }
 
+// An accepted `/sdlc revise` feedback and the plan version that it requested.
+export interface Revision { version: number; feedback: string; actor: string; commentId: number; at: string }
+
 export interface Lifecycle {
   schemaVersion: 2;
   issueNumber: number;
@@ -120,17 +123,24 @@ export interface Lifecycle {
   dependencyPatches?: DependencyPatch[];
   amendment?: Amendment;
   amendmentHistory?: AmendmentDecision[];
+  // Which completed tasks the decomposition after an integrated amendment kept, and why it kept no other one; display only.
+  retention?: { version: number; kept: string[]; dropped: { id: string; reasons: string[] }[] };
+  revisions?: Revision[];
   decisionHistory?: DelegatedDecisionRecord[];
   decisionRecovery?: boolean;
   planVersion?: number;
   preflight?: { kind: 'baseline' | 'dependencies' | 'installed'; sourceSha: string;
     resumePhase: 'researching' | 'awaiting_approval' | 'awaiting_amendment' | 'decomposing' };
+  // Measured by a baseline preflight under the trusted revision; context for agents, never gate evidence.
+  baselineCoverage?: { lines: number; branches: number; baseSha: string; controlSha: string };
   vendorRepair?: string;
   maintenanceRecovery?: string;
   feedback: string;
   resumePhase?: Phase;
   error?: string;
   prNumber?: number;
+  // Set after a finished lifecycle settles its costs and writes its final status; scans then stop after the state read.
+  quiescent?: true;
 }
 
 export function createLifecycle(issueNumber: number, requester: string, request: string, baseSha: string, baseBranch = 'main',
@@ -261,6 +271,20 @@ export function assertApproved(state: Lifecycle): void {
   state.plan.hash !== planHash(state.plan)) {
     throw new Error('An intact approved plan is required');
   }
+}
+
+// Only for a caller that proved that no protected path changed: the trusted harness that measured the baseline is the same.
+export function adoptControlRevision(state: Lifecycle, controlSha: string): void {
+  if (state.baselineCoverage?.controlSha === state.controlSha) state.baselineCoverage.controlSha = controlSha;
+  state.controlSha = controlSha;
+}
+
+// The gate compares each candidate with state.baseSha, so numbers for another base or harness would mislead an agent.
+export function currentBaselineCoverage(state: Lifecycle, controlSha = state.controlSha):
+  { lines: number; branches: number; sha: string } | undefined {
+  const measured = state.baselineCoverage;
+  if (!measured || measured.baseSha !== state.baseSha || measured.controlSha !== controlSha) return undefined;
+  return { lines: measured.lines, branches: measured.branches, sha: measured.baseSha };
 }
 
 export function executionHash(state: Lifecycle): string {

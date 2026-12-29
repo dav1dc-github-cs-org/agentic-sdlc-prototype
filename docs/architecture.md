@@ -160,7 +160,7 @@ flowchart TD
     ProcAuthorize["Labeled-event or authenticated receipt sender is a human repository writer"]
     ProcIgnore["Ignore unauthorized intake"]
     ProcInitialize["Bind event request snapshot and default-branch revision"]
-    ProcBaseline["preflighting: scan baseline before inference"]
+    ProcBaseline["preflighting: scan baseline and measure its coverage before inference"]
     subgraph ProcPlanning["Research and human approval"]
         ProcResearch["researching: inspect context and propose plan"]
         ProcPlan["Version and hash the accepted plan proposal"]
@@ -186,7 +186,7 @@ flowchart TD
         ProcTest["testing: add or evaluate independent tests"]
         ProcTestChanges["Testing agent proposed file changes"]
         ProcPublishTests["Publish tests and invalidate older evidence"]
-        ProcValidate["validating: execute tests and measure coverage"]
+        ProcValidate["validating: compare coverage-ignore hints, execute tests, check measured files, and measure coverage"]
         ProcDocument["documenting: reconcile docs with verified behaviour"]
         ProcDocChanges["Documentation agent proposed file changes"]
         ProcReview["reviewing: assess full feature and evidence"]
@@ -298,9 +298,9 @@ sequenceDiagram
   ApIssue-)ApControl: Issue event
   ApControl->>ApControl: Verify label-event sender and bind its issue snapshot
   ApControl->>ApState: Persist baseline preflight and registered scan job
-  ApControl-)ApChecks: Scan the bound baseline before inference
+  ApControl-)ApChecks: Scan the bound baseline and measure its coverage before inference
   ApChecks-->>ApControl: Current registered scan result
-  ApControl->>ApState: On success register research
+  ApControl->>ApState: On success store any baseline coverage and register research
   ApControl-)ApWorker: Dispatch the registered job
   ApWorker-->>ApControl: Artifact and completion event through GitHub
   ApControl->>ApControl: Validate result, version and hash proposed plan
@@ -316,7 +316,7 @@ sequenceDiagram
     alt Human requests a different approach
     ApHuman->>ApIssue: New /sdlc revise feedback comment
     ApIssue-)ApControl: New comment event
-    ApControl->>ApState: Retain unsettled cost identity, clear approval and active job, snapshot scope
+    ApControl->>ApState: Retain unsettled cost identity and revision feedback, clear approval and active job, snapshot scope
       opt Superseded worker is still running
     ApControl-)ApWorker: Request cancellation without accepting old results
       end
@@ -344,14 +344,14 @@ sequenceDiagram
     end
     opt Scoped amendment of an already approved plan
     ApControl->>ApState: Retain source and tasks and snapshot new scope and baseline
-    ApControl-)ApWorker: Propose exact amendment without approving it
+    ApControl-)ApWorker: Propose exact amendment from approved plan and revision history without approving it
     ApWorker-->>ApControl: Versioned plan and structured permissions
     ApControl->>ApState: Persist amendment proposal and required approver
       opt Amendment declares dependency artifacts
     ApControl-)ApChecks: Preflight the declared bytes against the nominated baseline
     ApChecks-->>ApControl: Pass or route the failed preflight through recovery
       end
-    ApControl->>ApIssue: Request exact amendment approval and required approver
+    ApControl->>ApIssue: Request exact approval with requirement diff, retention preview and required approver
     ApHuman->>ApIssue: New approve-amendment or reject-amendment vN command
     ApIssue-)ApControl: New comment event
     ApControl->>ApControl: Verify version, plan integrity and required human authority
@@ -378,15 +378,19 @@ trusted intake, even if they are not a repository writer. Writers may also
 approve. Among processed commands, those from other human authors receive an
 explicit rejection without authorizing a lifecycle change. Authorized authors
 also receive rejection feedback for invalid state, insufficient privileges for
-the command, or stale versions.
+the command, or stale versions. A comment from the requester or a writer that
+starts with `/sdlc` but matches no command form is also processed once: it gets
+a fixed usage reply that never quotes the comment. From any other author, such a
+comment stays an ordinary comment, with no reply and no state write.
 
 A first lifecycle can only be created from an authorized human label event, not
 from a later schedule or manual reconciliation. If the issue changes after that
 event, the event snapshot remains authoritative and execution blocks before a
 worker is dispatched. A revision snapshots the current issue and default branch, invalidates the
 active job, clears approval and evidence, retires existing tasks as not planned,
-and chooses a new versioned feature branch. Older branches and unsettled cost
-identities are retained; accounting uses their original commit and plan bindings.
+records its feedback in the revision history, and chooses a new versioned
+feature branch. Older branches and unsettled cost identities are retained;
+accounting uses their original commit and plan bindings.
 An edited issue requires a full revision, or a scoped amendment when a plan is
 already approved, before execution can continue. The same choices apply to
 protected-path default-branch movement. A trusted-baseline amendment needs a
@@ -449,7 +453,7 @@ sequenceDiagram
   HwState-->>HwWorker: Registered job, proposed or approved plan, tasks and evidence
   HwWorker->>HwWorker: Validate and migrate state in memory only
   HwWorker->>HwWorker: Check registered inputs and runnable state
-  HwWorker->>HwWorker: Derive capabilities with exact immutable baseline tests
+  HwWorker->>HwWorker: Derive capabilities: immutable baseline tests, coverage gate, and any current baseline numbers
     opt Matching incomplete draft
     HwWorker->>HwWorker: Restore only matching source, plan, workflow, task, step and execution hash
     end
@@ -604,16 +608,19 @@ flowchart TD
         GateAudit["npm dependency audit against lockfile"]
         GateSecrets["Checksum-pinned Gitleaks with trusted config"]
     end
+    GateMeasure["Optional job: measure probed baseline coverage for agents"]
     subgraph GateTests["validate stage: one required test job"]
         GateInstall["Install dependencies with scripts disabled"]
-        GateBaseline["Typecheck and execute baseline tests"]
+        GateHints["Compare coverage-ignore hints with baseline and record file digests before any code runs"]
+        GateBaseline["Typecheck and execute baseline tests, then confirm their measured files are unchanged"]
         GateCandidate["Typecheck and execute candidate tests"]
+        GateSources["Confirm each measured file keeps the bytes that the hint check read"]
         GateCoverage["Compare measured coverage to fixed policy"]
     end
     GateResult["Separate result job checks required job conclusions"]
     GateIntegration["This repository: read exact three-way trees and approved conflict resolutions"]
     GatePass["Return pass report"]
-    GateFail["Return structured blocker with failed jobs and CodeQL diagnostics"]
+    GateFail["Return structured blocker with failed jobs and CodeQL, security, or test diagnostics"]
     GateController["Controller authenticates result and chooses next phase"]
 
     GateSource -->|"Manifest and bundle, restored offline in each job"| GatePrepare
@@ -624,12 +631,17 @@ flowchart TD
     GateDependencies --> GateAudit -->|"Audit succeeds"| GateSecrets
     GateDependencies -->|"Integrity or download failure"| GateResult
     GateSarif -->|"Conclusion and any bounded diagnostics"| GateResult
-    GateSecrets --> GateResult
-    GateAudit -->|"Audit fails; secret step is skipped"| GateResult
-    GateStage -->|"validate"| GateInstall --> GateBaseline
-    GateBaseline --> GateCandidate --> GateCoverage --> GateResult
-    GateBaseline -->|"Failure"| GateResult
-    GateCandidate -->|"Failure"| GateResult
+    GateSecrets -->|"Conclusion and any redacted credential locations"| GateResult
+    GateAudit -->|"Audit fails with any advisory diagnostics; secret step is skipped"| GateResult
+    GateStage -->|"Baseline preflight only"| GateMeasure
+    GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
+    GateStage -->|"validate"| GateInstall --> GateHints --> GateBaseline
+    GateHints -->|"Failure with each new hidden line"| GateResult
+    GateBaseline --> GateCandidate --> GateSources --> GateCoverage
+    GateSources -->|"Failure with each changed or missing file"| GateResult
+    GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
+    GateBaseline -->|"Failure with no structured cause"| GateResult
+    GateCandidate -->|"Failure and any proven cause"| GateResult
     GateStage -->|"integrate for this repository"| GateIntegration --> GateResult
     GateResult -->|"Required jobs and stage-specific receipt are valid"| GatePass
     GateResult -->|"Required job or stage-specific receipt is not valid"| GateFail
@@ -639,7 +651,8 @@ flowchart TD
 
 `scan` requires `prepare`, `codeql`, and `security`. `validate` requires
 `prepare` and `tests`. `integrate` requires `prepare`, `integration`, and a valid
-tree-hash receipt; unrelated jobs are intentionally not required.
+tree-hash receipt; unrelated jobs are intentionally not required. A baseline
+preflight also runs the `coverage` job, which is never required.
 If preparation fails, the result job cannot produce an accepted report.
 For a registered target, every stage also requires `source`. A target's
 `integrate` tree hash comes only from `source`, which holds the read access
@@ -667,7 +680,10 @@ The current checks include:
   lifecycle scripts. A trusted runner invokes TypeScript and Node tests with
   c8, using test and source patterns from policy.
 - **Coverage:** at least 80% lines and 70% branches, with no permitted drop from
-  the baseline. Missing tests or invalid coverage data fail validation.
+  the baseline. Missing tests or invalid coverage data fail validation. A
+  coverage-ignore hint that hides a line that the baseline does not hide fails
+  validation before any code runs. A test that changes or deletes a measured
+  file fails validation after the tests run.
 
 On SARIF validation failure, the validator emits JSON-encoded diagnostics through
 a job output. Blocking findings include at most ten rule IDs, source locations,
@@ -678,6 +694,104 @@ diagnostics fall back to the failed job names and run link; they cannot turn a
 failed check into a pass. The full SARIF remains in the `sdlc-codeql` artifact.
 Registered job, approved plan, trusted revision, and source-commit checks remain
 unchanged.
+
+The dependency audit and the secret scan write the same `diagnostics` and
+`blocker` outputs. Neither scanner runs source code. An audit finding becomes a
+`candidate_defect` that names the lockfile that npm read, `package-lock.json` or
+`npm-shrinkwrap.json`. Its `audit` diagnostics give each high or critical
+advisory: the GHSA ID or npm advisory number as the rule, the package, the
+vulnerable range, the installed locations, and the available fix. The policy
+protects lockfiles, so the controller changes this blocker to a
+`baseline_defect` and asks for baseline maintenance. This occurs in a preflight
+and in a candidate scan, and the controller does not rerun the same audit
+automatically. A secret finding becomes a `capability_gap` with `secrets`
+diagnostics. They give the rule, the file, the line, and the configured
+description, never the match or the secret. A `capability_gap` waits for a
+maintainer, so no coding repair or maintenance proposal receives a secret
+finding. In a dependency preflight, a finding only in staged dependency files
+selects the next approved alternative instead, as a CodeQL finding does. This
+applies only when every `secrets` diagnostic names a staged dependency file.
+The validator lists at most 20 diagnostics; when it cannot list a finding or
+place it in the scanned directory, that report includes a diagnostic without a
+path. Such a report, or one that also names another file, waits for a
+maintainer, because the unknown finding can be an application credential. The
+secret step still fails when Gitleaks itself fails. An audit that cannot run
+gives only text diagnostics and keeps the generic blocker. The result job
+accepts a security blocker only when the security job failed, and only in these
+two forms. When CodeQL also fails, the security blocker comes first, because a
+maintainer must act before a CodeQL repair is useful. Both texts then appear,
+labeled as untrusted scanner data, and each keeps at most 5000 characters. The
+`sdlc-security` artifact keeps the audit report and the redacted Gitleaks
+report.
+
+The test validator writes the same two outputs when the candidate fails. It
+classifies only a cause that the candidate run proves: TypeScript errors,
+failing tests, or coverage below the policy minimum or below the baseline. It
+stops at the first failing step and reports it as one `candidate_defect` with at
+most 20 `tests` diagnostics. They give the file and line, the test name and
+first error lines, or the baseline and candidate percentages with the uncovered
+lines and branches. Coverage gaps that the candidate added come before gaps that
+the baseline already had. A diagnostic names a path only when a coding repair
+may change that file, so a failing immutable test asks for a source repair and
+never for baseline maintenance. A baseline failure, timeout, signal, or unparsed
+output has no structured cause. This includes a test timeout and a test file
+that a signal stopped, which Node reports as failed tests in a run that c8 ends
+normally. The tests job runs candidate code, which can
+write that job's outputs. The result job therefore accepts its blocker only when
+the tests job failed, not when it was cancelled or skipped. The blocker must
+also be a repository-wide `candidate_defect` with only `tests` diagnostics and
+repairable paths. The result job labels the text as untrusted check data. Other
+output keeps the generic failed-job blocker. The `sdlc-coverage` artifact keeps
+each suite's `lcov.info` and `tests.tap` reports.
+
+Before the test validator runs any code, it compares coverage-ignore hints. It
+reads each file that `policy.sourcePaths` selects in the candidate and in the
+baseline, and it parses the hints with the grammar of the pinned
+v8-to-istanbul, which c8 uses. These are the `c8`, `v8`, and `node:coverage`
+forms of `ignore next` with an optional count, `c8` and `v8` `ignore start` and
+`ignore stop`, and `node:coverage disable` and `enable`. A test compares this
+parser with the pinned parser, so a c8 upgrade that changes the grammar fails
+the suite. A candidate line that a hint hides fails when the baseline does not
+hide a line with the same trimmed text. Thus existing hints can move with
+their code, but a new hint, a hint that moves to hide other text, or new code
+in an existing ignored range is a `candidate_defect`. The check compares text,
+not location, so a hint that moves together with a line of the same text into
+other code passes. A reviewer must check moved hints. Its `coverage.ignore`
+diagnostic names the file and lists every new hidden line. It sets `path` and
+`line` to the first one only when a coding repair may change that file. The
+validator reads the
+files before candidate code runs and keeps the SHA-256 digest of each one. The
+tests run in the same checkout, and c8 reads the files after the tests, so a
+test could add a hint or delete an uncovered file after the check. After the
+candidate tests, a file that has different bytes or is missing is a
+`candidate_defect` with a `coverage.source` diagnostic, which sets `path` only
+when a coding repair may change that file. The baseline suite gets the same
+check, because the candidate runs every baseline test: a baseline test that
+changes a measured file is a baseline failure, not a candidate defect. This
+check compares bytes after the run; it does not isolate the run. Candidate code
+can still restore a file before the check reads it, add a file that a pattern
+selects, or write the raw coverage data of c8, so human review of the tests
+stays necessary. The selection includes dot directories, the contents of a directory
+whose name matches a pattern, and links to files, a superset of the files that
+c8 can measure. It skips `node_modules`, which c8 never measures. A file that
+no `policy.sourcePaths` pattern selects, such as a test file under `test/`, is
+not checked.
+
+A baseline preflight also measures baseline coverage for agents. The
+`coverage` job runs only the probed baseline at `scan_sha`, with no credential,
+under the trusted c8 configuration. It outputs the line and branch
+percentages. The result job copies them into the report only when that job
+succeeded and every required scan job passed. The controller accepts them only
+from a registered baseline preflight and stores them with the probed base SHA
+and the job's trusted revision. A worker adds them to `capabilities.coverage`
+only while both still match. The controller keeps them when it adopts a
+trusted revision that changes no protected path, at approval or between jobs.
+A new base, such as after an amendment integration, and the new trusted
+revision of `/sdlc amend` remove them. Intake, approval against a moved base,
+and `/sdlc revise` run a baseline preflight that measures them again. The
+numbers are context, never gate evidence: the `validate` stage
+measures both suites again. Baseline code can write the job's output, so a
+forged value can only mislead an agent.
 
 The security and final review agents assess the complete integrated diff and
 available evidence. They are advisory assessments with limited tool access,
@@ -696,6 +810,15 @@ still leads to independent scans and deterministic validation as shown above.
 These are prompt-level completeness rules, not new schema-enforced fields or
 browser-validation capabilities. Test-only scope and baseline immutability at
 `state.baseSha` are unchanged.
+
+The shared worker instructions give research, coding, and testing the coverage
+gate: the trusted c8 configuration over `policy.sourcePaths`, the thresholds,
+`maxDrop`, and `capabilities.coverage`. A passing target script, such as
+`npm run verify`, does not prove that the gate passes, because the target can
+use weaker options. Agents remove a branch that no input can reach or add a
+test that reaches it, and they do not add coverage-ignore hints. A test job
+that finds a new branch that no test can reach reports a `candidate_defect`
+with the file and line, which goes to a coding repair before `validate`.
 
 The Security profile requires explicit coverage, findings, outstanding checks,
 and a handoff. It prioritizes high-risk paths without silently dropping other
@@ -770,7 +893,7 @@ flowchart TD
     RecoveryDelegated -->|"Invalidate old gate evidence and resume stage"| RecoveryActive
     RecoveryFindings -->|"Permitted repair and new remedy within budget"| RecoveryCode
     RecoveryFindings -->|"Transient failure within budget"| RecoveryRetry
-    RecoveryFindings -->|"Incomplete work within budget"| RecoveryContinue
+    RecoveryFindings -->|"Incomplete work within budget, not a repeated check input"| RecoveryContinue
     RecoveryContinue -->|"Revalidate draft and original acceptance"| RecoveryActive
     RecoveryFindings -->|"Task-local wait with unrelated ready work"| RecoveryReadyTask
     RecoveryFindings -->|"Capability prerequisite with unrelated ready work"| RecoveryPrerequisite
@@ -840,7 +963,10 @@ flowchart TD
 - **Structured recovery:** verified categories route separately. Automatic retries,
   repairs, continuations and splits are bounded by fingerprint, stage, task/step,
   global jobs and repairs. Identical deterministic repairs stop without another
-  inference. Task-local blockers permit unrelated ready tasks; repository trust
+  inference, and a deterministic check stage reruns an identical input only
+  once. An identical input has the same source, trusted revision, plan,
+  execution breakdown, and probed commit, so the next dependency alternative is
+  a new input. Task-local blockers permit unrelated ready tasks; repository trust
   failures do not. Retry and continuation resume the original registered stage;
   only coding repairs and approved coding steps route to coding. Invalid recovery
   payloads consume bounded worker failures.
@@ -859,21 +985,38 @@ flowchart TD
   the affected work must be amended or revised; while the maintainer
   prerequisite remains unresolved, amendment approval requires a writer. The
   controller does not retry automatically or dispatch maintenance for the gap.
+  A secret-scan finding uses this route. In a dependency preflight, a finding
+  only in the staged files of one dependency selects its next approved
+  alternative, or else needs a new decision. Patch permission never covers it.
 - **Amendments:** automatically proposed for eligible approval conflicts, never
   automatically approved. A prior approved plan is required. Automatic proposals
   start only when the lifecycle is blocked, no amendment is pending, and the
   current default-branch head still matches the trusted revision. Human commands
   bind exact source, baseline, request,
   plan and workflow. Stale proposals can be replaced with higher versions.
+  Research treats the approved plan and the recorded `/sdlc revise` feedback as
+  newer than the issue text, and the approved plan as newer than that feedback.
+  The proposal comment shows the requirement diff
+  against the approved plan as escaped JSON strings, so whitespace and
+  invisible characters show, the other changed policy fields, and a retention
+  preview for exact copies; it is display only and the plan hash stays the
+  approval binding.
   Three-way integration preserves disjoint work; actual overlapping application
   files need exact maintainer-approved blob-bound resolutions. Protected files
   and baseline tests are outside the resolution path. All final gates rerun.
+  Decomposition after integration copies each completed task. The controller
+  keeps a completed task only for an exact copy whose own requirements keep
+  their text and whose dependencies stay complete. A task that names no
+  requirement needs the whole requirement set unchanged. The issue status lists
+  the kept tasks and why each other completed task runs again.
 - **Baseline maintenance:** a proposal-only role prepares exact diagnosed file
   replacements. The controller persists a writer's explicit patch-hash command
   before creating a separate draft PR. A lost response is retried idempotently.
   Neither feature source nor main is automatically changed by the proposal.
   After normal review and merge, an already approved feature may use a scoped
   amendment. Before approval, or when starting over is intended, use full revision.
+  A failed dependency audit uses this route, because the policy protects
+  lockfiles.
 - **Manual controls:** requester or writer may pause, revise, or cancel.
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
@@ -948,7 +1091,7 @@ flowchart LR
     ComponentReceipts -->|"Cursor, target API, and control revision"| ComponentGitHub
     ComponentGitHub -->|"Target state paths, run titles, and exposure rank"| ComponentTargets
     ComponentController -->|"Commands and plan approval"| ComponentDomain
-    ComponentController -->|"Jobs, cost observations and publication prerequisites"| ComponentLifecycle
+    ComponentController -->|"Jobs, cost observations, revision adoption, and publication prerequisites"| ComponentLifecycle
     ComponentController -->|"Platform operations"| ComponentGitHub
     ComponentController -->|"Validate results"| ComponentContracts
     ComponentController -->|"Restrict proposed changes"| ComponentChanges
@@ -959,14 +1102,15 @@ flowchart LR
     ComponentGitHub -->|"Recheck approved integration authority"| ComponentRecovery
     ComponentGitHub -->|"Enforce dependency pins before publication"| ComponentDependencies
     ComponentWorker -->|"Read registered lifecycle"| ComponentGitHub
-    ComponentWorker -->|"Check approval integrity"| ComponentLifecycle
+    ComponentWorker -->|"Check approval integrity and read current baseline coverage"| ComponentLifecycle
     ComponentWorker -->|"Validate runtime policy, job inputs and reports"| ComponentContracts
     ComponentWorker -->|"Collect bounded text changes"| ComponentChanges
-    ComponentWorker -->|"Shared permission and draft-path checks"| ComponentChanges
+    ComponentWorker -->|"Shared permission, draft-path, and check-blocker path checks"| ComponentChanges
     ComponentWorker -->|"Isolated pinned artifact preflight"| ComponentDependencies
     ComponentWorker -->|"Fetch, bundle, verify, and restore target source"| ComponentSource
     ComponentSource -->|"Resolve the registered target"| ComponentTargets
     ComponentValidate -->|"Read trusted policy"| ComponentContracts
+    ComponentValidate -->|"Name only repairable or safe diagnostic paths"| ComponentChanges
 ```
 
 ### Component Inventory
@@ -988,7 +1132,7 @@ flowchart LR
 | [GitHub](../src/github.ts) | Effects | Adapter | State and repository writes |
 | [Worker](../src/worker.ts) | Execution | CLI | Prepare, fetch target source, and package results |
 | [Source](../src/source.ts) | Execution | Transport | Bundle target commits without executing them and restore them offline |
-| [Validator](../src/validate.ts) | Execution | CLI | Run tests and enforce gates |
+| [Validator](../src/validate.ts) | Execution | CLI | Run tests, enforce gates and hint rules, measure baselines, and report proven findings and candidate failures |
 
 ## State and Evidence
 
@@ -1004,9 +1148,12 @@ flowchart LR
 | Job | One registered attempt to execute a stage against a commit |
 | Recovery | Verified blocker, stage/task/step fingerprint, bounded attempts, optional unaccepted draft or maintainer proposal |
 | Amendment | Retained source and tasks, nominated baseline, exact proposed permissions, required human decision |
+| Retention | Completed tasks that the decomposition after an integrated amendment kept, and the reasons for each other one; display only |
+| Revision history | Feedback, requested plan version, actor, and comment of each accepted full revision; research context, not authority |
 | Dependency patch | Original and patched hashes bound to the current approved plan and accepted publication |
 | Pending cost | Original job identity, fixed expiry, and optional observed measurements; not execution authority |
 | Usage history | Settled job/persona attribution, observed model/token metadata, and any recorded accepted-result commit; not gate evidence |
+| Baseline coverage | Line and branch percentages of a measured baseline, bound to its base and trusted revision; agent context, not gate evidence |
 | Evidence | Accepted stage summary and run reference for one commit |
 | Feature PR | Published integrated feature, awaiting normal human review |
 
@@ -1057,6 +1204,29 @@ is backfilled from legacy plan prose. New phases and stages require the upgraded
 controller, profiles and workflows together. Recovery history and draft payloads
 are bounded, and state writes over 1 MB are rejected before publication.
 
+Optional `baselineCoverage` keeps the line and branch percentages from the last
+baseline preflight that measured them, with the measured `baseSha` and the
+trusted `controlSha`. Version-1 records cannot carry it. Records without it load
+unchanged, and agents then get no baseline numbers. Older strict readers reject
+it, so the controller, the worker, and the checks workflow deploy together.
+
+Optional `retention` records the completed tasks that the last decomposition
+after an integrated amendment kept, and why it kept no other one. The status
+shows it only for the plan version that it was made for, and `/sdlc revise`
+removes it. It grants nothing: task completion stays in `tasks`. Version-1
+records cannot carry it, and older strict readers reject it.
+
+Optional `revisions` keeps the newest accepted `/sdlc revise` feedback, at most
+20 entries and 24,000 feedback characters, each with its requested plan version,
+actor, comment ID, and time. Research reads it so that an amendment keeps
+revision decisions; it grants nothing, and approval still binds the plan hash.
+A later revision appends to it. Version-1 records cannot carry it, records
+without it load unchanged, and older strict readers reject it.
+
+Recovery blockers can use the diagnostic tools `audit` and `secrets`, for a
+failed dependency audit and a secret finding. Older strict readers reject a
+stored recovery with either value, so rollback must retain them.
+
 The storage adapter returns a transient `needsMigration` flag alongside the
 original file SHA. Only the controller saves the upgrade, before any command,
 PR processing, or terminal-state early return. This includes `pr_open`, `merged`,
@@ -1064,6 +1234,14 @@ and `cancelled` records. Workers use the same read-only loader and cannot persis
 an upgrade. Migration is idempotent: an uncommitted write can be retried, a lost
 acknowledgement is resolved by reloading, and stale writers fail the existing
 SHA concurrency check. The flag is not stored in the lifecycle JSON.
+
+Optional `quiescent: true` is stored. The controller sets it once a `merged`
+lifecycle, or a `cancelled` lifecycle without a feature PR, has no pending costs
+and its final status write succeeds. Later reconciliations stop after the state
+read and any migration write, so a finished record costs one read and no issue,
+comment, or PR request. A `cancelled` lifecycle with a feature PR never becomes
+quiescent, because a reopened PR can still merge. The stored record still blocks
+a second lifecycle for the same issue.
 
 The migration does not authorize new work or relax trusted-revision checks.
 Deploy only after older controller and worker runs are idle, following
@@ -1081,6 +1259,7 @@ Deploy only after older controller and worker runs are idle, following
 | `job.inputSha` | Source commit supplied to a particular worker |
 | `job.executionHash` and `job.stepId` | Bind an exact task breakdown and optional registered split step |
 | `job.probeSha` | Separate immutable baseline used by a registered preflight scan |
+| `baselineCoverage` | Agent-context coverage of the probed baseline, bound to that `baseSha` and to the trusted `controlSha`; never gate evidence |
 | `job.runId` | Accepted GitHub run for the registered job |
 | `spend` | Cumulative recorded runner time and AI credits |
 | `spend.models` | Optional distinct concrete model IDs observed in settled primary-agent receipts; informational, not a complete model history |
@@ -1099,7 +1278,10 @@ whole lifecycle, because `workflow_dispatch` always runs at the head: a pin left
 behind by unrelated commits would fail every worker's revision gate and stall the
 lifecycle silently. Between registered jobs the controller compares its pinned
 revision with the current head and adopts the head when no protected path
-differs. A protected-path difference means the trusted harness itself moved, so
+differs. Approval adopts the head on the same condition. Each adoption also
+moves the trusted revision of `baselineCoverage`, because the harness that
+measured it did not change. A protected-path difference means the trusted
+harness itself moved, so
 the lifecycle stops for a full revision or a maintainer-requested scoped amendment.
 Anything the comparison cannot judge cleanly, such as a revert, a force push, or
 a diff at the API's file cap, is treated as a protected-path change.
@@ -1309,8 +1491,10 @@ a gate; being near the cap alone must not invalidate a completed review.
 | Consecutive infrastructure failures before blocking | 2 |
 | Total registered jobs per lifecycle | 40 |
 | Approved execution steps per split task | 2 to 12; original acceptance criteria retained |
-| Automatic attempts per recovery fingerprint | 2; coding repairs also consume the shared repair budget |
+| Automatic attempts per recovery fingerprint | 2; coding repairs also consume the shared repair budget; a check stage reruns an identical input once |
 | Recovery records and amendment decisions | Up to 40 of each |
+| Revision history | Newest 20 accepted revisions within 24,000 feedback characters |
+| Requirement diff in an amendment comment | 8,000 characters; a note counts the changes not shown |
 | Retained draft or maintenance proposal changes | Up to 300,000 serialized bytes each |
 | Recovery transition and persisted state size | 900,000-byte transition check; 1,000,000-byte write limit |
 | Deferred cost collection window | 90 minutes from first deferral |
@@ -1509,7 +1693,9 @@ digest-bound bundle artifact.
 Agent inference credentials belong to `sdlc-agent`; they do not grant the
 controller's repository publishing authority. The CodeQL job has scoped
 `security-events: write`, but no App token and no candidate build.
-Candidate tests run in separate jobs without either App credential.
+Candidate tests run in separate jobs without either App credential. The
+optional `coverage` job also has neither credential, and it runs only baseline
+code.
 
 Before the agent starts, the agent job installs the dependencies of `source/`
 with `npm ci --ignore-scripts`. The step runs on the runner, outside the agent

@@ -2,10 +2,10 @@ import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domai
 import { reportSchema, type Change, type Cost, type Intake, type Policy, type Report } from './contracts.ts';
 import { validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
-import { activateVendorRepair, beginAmendment, decideAmendment, enterPreflight, previousPlanVersion, resolveTaskRecoveries, retainCompletedTasks, routeRecovery,
-  validateMaintenance, validateRequirementCoverage } from './recovery.ts';
+import { activateVendorRepair, beginAmendment, decideAmendment, describeAmendment, describeRetention, enterPreflight, previousPlanVersion,
+  recordRevision, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, validateMaintenance, validateRequirementCoverage } from './recovery.ts';
 import {
-  acceptDelegatedDecision, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
+  acceptDelegatedDecision, adoptControlRevision, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
   nextPublicationPhase, nextTask, observeCost, recordChange,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost, type Stage,
   type TargetRef, type Task,
@@ -70,6 +70,25 @@ const stages: Partial<Record<Phase, Stage>> = {
 };
 const terminalPhases: Phase[] = ['cancelled', 'merged'];
 
+// No command, label or PR event can change the phase of these lifecycles again; only pending costs can still settle.
+function finished(state: Lifecycle): boolean {
+  return state.phase === 'merged' || state.phase === 'cancelled' && !state.prNumber;
+}
+
+function quiescent(state: Lifecycle): boolean {
+  return state.quiescent === true && finished(state) && !state.pendingCosts?.length;
+}
+
+// Shared by /sdlc retry and the status controls, so the status never offers a retry that would be rejected.
+function retryRefusal(state: Lifecycle): string | undefined {
+  if (state.phase !== 'blocked' || !state.resumePhase) return 'Lifecycle is not blocked';
+  if (state.amendment) return 'An amendment must complete before execution can resume';
+  if (state.recoveries?.some(recovery => ['waiting_approval', 'waiting_maintainer', 'exhausted', 'rejected'].includes(recovery.status))) {
+    return 'Recovery requires a changed remedy or an approved amendment; retry cannot change its authority';
+  }
+  return undefined;
+}
+
 function transientPlatformError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const candidate = error as Error & { status?: unknown; code?: unknown; cause?: { code?: unknown };
@@ -96,9 +115,11 @@ export class Controller {
   }
 
   async tick(number: number, intake?: Intake): Promise<void> {
-    const issue = await this.platform.issue(number);
     let record = await this.platform.load(number);
     if (record?.needsMigration) await this.platform.save(record);
+    // Returning here still finds the stored record, so a relabel or a new receipt cannot start a second lifecycle.
+    if (record && quiescent(record.state)) return;
+    const issue = await this.platform.issue(number);
     if (!record) {
       if (!intake || intake.issueNumber !== number || !issue.open || !issue.labeled ||
           issue.author.toLowerCase() !== intake.requester.toLowerCase() || !await this.platform.canWrite(intake.actor)) return;
@@ -110,8 +131,13 @@ export class Controller {
     }
     const state = record.state;
     await this.reconcileCosts(record);
-    if (state.phase === 'merged' || state.phase === 'cancelled' && !state.prNumber) {
+    if (finished(state)) {
       await this.status(state);
+      // Only a successful final status write makes the record quiescent; a failed write is retried by the next scan.
+      if (!state.pendingCosts?.length && !state.quiescent) {
+        state.quiescent = true;
+        await this.platform.save(record);
+      }
       return;
     }
     if (state.prNumber) {
@@ -139,13 +165,19 @@ export class Controller {
     const comments = (await this.platform.comments(number)).sort((first, second) => first.id - second.id);
     const present = new Set(comments.map(comment => `comment:${comment.id}`));
     state.processedEvents = state.processedEvents.filter(key => present.has(key));
+    // One permission lookup per actor and tick, so repeated comments by one actor cannot multiply API calls.
+    const writers = new Map<string, Promise<boolean>>();
     for (const comment of comments) {
       const key = `comment:${comment.id}`;
       if (!comment.human || state.processedEvents.includes(key)) continue;
       const command = parseCommand(comment.body);
       if (!command) continue;
-      const maintainer = await this.platform.canWrite(comment.actor);
-      const requester = comment.actor.toLowerCase() === state.requester.toLowerCase();
+      const actor = comment.actor.toLowerCase();
+      if (!writers.has(actor)) writers.set(actor, this.platform.canWrite(comment.actor));
+      const maintainer = await writers.get(actor)!;
+      const requester = actor === state.requester.toLowerCase();
+      // A malformed command from any other actor stays an ordinary comment: no reply and no state write.
+      if (command.kind === 'invalid' && !maintainer && !requester) continue;
       state.processedEvents.push(key);
       if (!maintainer && !requester) {
         await this.platform.comment(number, key,
@@ -156,6 +188,9 @@ export class Controller {
       try {
         if (state.phase === 'pr_open') {
           throw new Error(`The feature pull request #${state.prNumber} is open; manage this change through PR review.`);
+        }
+        if (command.kind === 'invalid') {
+          throw new Error(`${command.reason} Edited comments are not read, so post the corrected command in a new comment.`);
         }
         if (command.kind === 'propose-maintenance') {
           if (!maintainer) throw new Error('Only maintainers can publish a baseline repair proposal');
@@ -194,7 +229,7 @@ export class Controller {
           // No work exists yet, so the approved plan starts from the revision it is approved against.
           state.baseSha = baseline.sha;
           state.headSha = baseline.sha;
-          state.controlSha = controlRevision(baseline);
+          adoptControlRevision(state, controlRevision(baseline));
           state.phase = 'decomposing';
           if (moved && this.policy.preflight) enterPreflight(state, 'baseline', 'decomposing');
           else activateVendorRepair(state);
@@ -206,6 +241,7 @@ export class Controller {
           state.job = undefined;
           if (state.amendment) state.planVersion = Math.max(previousPlanVersion(state), state.amendment.version);
           state.amendment = undefined;
+          state.retention = undefined;
           state.preflight = undefined;
           state.vendorRepair = undefined;
           state.maintenanceRecovery = undefined;
@@ -217,11 +253,14 @@ export class Controller {
           state.controlSha = controlRevision(baseline);
           state.headSha = baseline.sha;
           state.baseBranch = baseline.branch;
-          state.branch = `agentic/epic-${number}-v${previousPlanVersion(state) + 1}`;
+          const version = previousPlanVersion(state) + 1;
+          state.branch = `agentic/epic-${number}-v${version}`;
           state.tasks = [];
           state.tasksLinked = undefined;
           state.evidence = [];
           state.feedback = command.feedback.slice(0, 24000);
+          state.revisions = recordRevision(state.revisions, { version, feedback: state.feedback, actor: comment.actor,
+            commentId: comment.id, at: comment.createdAt });
           state.error = undefined;
           state.phase = 'researching';
           state.resumePhase = undefined;
@@ -235,14 +274,10 @@ export class Controller {
           await this.interrupt(record, command.kind === 'pause' ? 'paused' : 'cancelled');
         } else {
           if (!maintainer) throw new Error('Only maintainers can resume or retry execution');
-          const expected = command.kind === 'retry' ? 'blocked' : 'paused';
-          if (state.phase !== expected || !state.resumePhase) throw new Error(`Lifecycle is not ${expected}`);
-          if (command.kind === 'retry' && state.amendment) throw new Error('An amendment must complete before execution can resume');
-          if (command.kind === 'retry' && state.recoveries?.some(recovery =>
-              ['waiting_approval', 'waiting_maintainer', 'exhausted', 'rejected'].includes(recovery.status))) {
-            throw new Error('Recovery requires a changed remedy or an approved amendment; retry cannot change its authority');
-          }
-          state.phase = state.resumePhase;
+          const refusal = command.kind === 'retry' ? retryRefusal(state)
+            : state.phase !== 'paused' || !state.resumePhase ? 'Lifecycle is not paused' : undefined;
+          if (refusal) throw new Error(refusal);
+          state.phase = state.resumePhase!;
           if (state.job) this.retainCost(state, state.job);
           state.job = undefined;
           state.failures = 0;
@@ -300,7 +335,7 @@ export class Controller {
     if (controlRevision(current) !== state.controlSha) {
       // No job is registered here, so adopting the head cannot invalidate a pending result, and
       // workflow_dispatch only ever runs at the head: a stale pin would silently skip every worker.
-      state.controlSha = controlRevision(current);
+      adoptControlRevision(state, controlRevision(current));
       await this.platform.save(record);
     }
     if (state.retryAt && this.clock().getTime() < Date.parse(state.retryAt)) {
@@ -424,6 +459,9 @@ export class Controller {
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
       validateChanges(report.changes, job.stage, this.policy);
       if (report.integrationHash && job.stage !== 'integrate') throw new Error('Only registered integration jobs may return an integration hash');
+      if (report.baselineCoverage && job.purpose !== 'baseline_preflight') {
+        throw new Error('Only a registered baseline preflight may report baseline coverage');
+      }
       if (job.stage === 'integrate' && report.outcome === 'pass' && report.integrationHash !== await this.platform.integration(state)) {
         throw new Error('Integration result does not match the approved source and baseline');
       }
@@ -476,6 +514,10 @@ export class Controller {
       const preflight = state.preflight;
       recordUsageResult(state, job, report.outcome, state.headSha);
       resolveTaskRecoveries(state, job);
+      // The check measured the probed baseline under the job's trusted revision; a run without numbers keeps older ones.
+      if (preflight.kind === 'baseline' && report.baselineCoverage) {
+        state.baselineCoverage = { ...report.baselineCoverage, baseSha: preflight.sourceSha, controlSha: job.controlSha };
+      }
       state.job = undefined;
       state.failures = 0;
       state.error = undefined;
@@ -493,14 +535,18 @@ export class Controller {
     }
     if (state.preflight?.kind === 'dependencies' && report.blocker) {
       const paths = report.blocker.paths;
-      if (advanceDependency(state, paths)) {
+      const files = new Set(selectedDependencies(state).flatMap(({ variant }) => variant.files.map(file => file.path)));
+      // A credential in any other file waits for a maintainer. The validator lists a diagnostic without a path for a
+      // finding that it cannot place or list, so a secret report is the dependency's only when each diagnostic names one.
+      const elsewhere = report.blocker.category === 'capability_gap' && (!report.blocker.diagnostics.length ||
+        report.blocker.diagnostics.some(item => !item.path || !files.has(item.path)) || paths.some(path => !files.has(path)));
+      if (!elsewhere && advanceDependency(state, paths)) {
         state.job = undefined;
         state.feedback = report.summary;
         await this.platform.save(record);
         return;
       }
       const planPolicy = dependencyPlan(state);
-      const files = new Set(selectedDependencies(state).flatMap(({ variant }) => variant.files.map(file => file.path)));
       if (paths.length && paths.every(path => files.has(path) && planPolicy?.vendorSecurityPatches.includes(path)) &&
           report.blocker.diagnostics.length && report.blocker.diagnostics.every(item => item.tool === 'codeql')) {
         const resume = state.preflight.resumePhase;
@@ -520,7 +566,7 @@ export class Controller {
         await this.platform.save(record);
         return;
       }
-      if (paths.some(path => files.has(path))) report.blocker = { ...report.blocker, category: 'approval_conflict',
+      if (!elsewhere && paths.some(path => files.has(path))) report.blocker = { ...report.blocker, category: 'approval_conflict',
         constraint: 'The proposed dependency failed preflight and has no approved passing alternative or security-patch permission' };
     }
     if (report.decision) {
@@ -828,6 +874,7 @@ export class Controller {
     if (state.phase === 'awaiting_amendment' && amendment?.plan) {
       await this.platform.comment(state.issueNumber, `amendment:${amendment.version}`,
         `## Proposed amendment v${amendment.version}\n\n${amendment.plan.body}${permissionText(amendment.plan)}\n\n` +
+        `${describeAmendment(amendment)}\n\n` +
         `Retained source: \`${amendment.sourceSha}\`. New baseline: \`${amendment.targetSha}\`. ` +
         `Trusted revision: \`${amendment.controlSha}\`. Plan hash: \`${amendment.plan.hash}\`.\n\n` +
         'Existing gate evidence will not be reused. Integration and current-commit validation remain mandatory.\n\n' +
@@ -843,6 +890,8 @@ export class Controller {
       `## Agentic SDLC\n\nState: **${state.phase}**\n\n` +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
       `Jobs: ${state.sequence}/${this.policy.maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +
+      (state.retention && state.retention.version === state.plan?.version
+        ? `Amendment v${state.retention.version} kept ${describeRetention(state.retention.kept, state.retention.dropped)}\n\n` : '') +
       `${this.spend(state)}\n\n` +
       (state.job ? `Active job: \`${state.job.id}\` (${state.job.stage}).\n\n` : '') +
       (state.preflight ? `Preflight: ${state.preflight.kind}, source \`${state.preflight.sourceSha}\`. Not final candidate evidence.\n\n` : '') +
@@ -853,7 +902,22 @@ export class Controller {
       (state.prNumber ? `Feature PR: #${state.prNumber}\n\n` : '') +
       (['pr_open', 'merged', 'cancelled'].includes(state.phase)
         ? 'This lifecycle no longer accepts `/sdlc` commands. Continue through pull request review.'
-        : 'Controls: `/sdlc pause`, `/sdlc resume`, `/sdlc cancel`, `/sdlc retry`, `/sdlc amend <feedback>`.'));
+        : this.controls(state)));
+  }
+
+  // Lists only commands the current state can accept; maintainer-only commands are marked.
+  private controls(state: Lifecycle): string {
+    const commands: string[] = [];
+    if (state.phase === 'awaiting_approval' && state.plan) commands.push(`\`/sdlc approve v${state.plan.version}\``);
+    if (state.phase === 'awaiting_amendment' && state.amendment?.plan) {
+      commands.push(`\`/sdlc approve-amendment v${state.amendment.version}\``, `\`/sdlc reject-amendment v${state.amendment.version}\``);
+    }
+    if (state.phase === 'paused' && state.resumePhase) commands.push('`/sdlc resume` (maintainer)');
+    if (!retryRefusal(state)) commands.push('`/sdlc retry` (maintainer)');
+    if (!['paused', 'blocked'].includes(state.phase)) commands.push('`/sdlc pause`');
+    if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
+    commands.push('`/sdlc revise <feedback>`', '`/sdlc cancel`');
+    return `Controls: ${commands.join(', ')}.`;
   }
 
   private request(issue: Issue): string { return this.requestText(issue.title, issue.body); }

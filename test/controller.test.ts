@@ -7,7 +7,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Controller, RetryablePlatformError, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
 import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type Intake, type Report } from '../src/contracts.ts';
-import { createLifecycle, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
+import { adoptControlRevision, createLifecycle, currentBaselineCoverage, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import { fileDigest } from '../src/dependencies.ts';
 
 const policy = { ...policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8'))), preflight: false };
@@ -35,9 +35,12 @@ class FakePlatform implements Platform {
   immutableTests: string[] = [];
   trustedChange = false;
   disposition: 'open' | 'closed' | 'merged' = 'open';
-  async issue() { return this.input; }
-  async comments() { return this.messages; }
-  async canWrite(actor: string) { return actor === 'maintainer'; }
+  // GitHub.comment() also reads the issue comments, so each call here is at least one comment read.
+  calls = { issue: 0, comments: 0, comment: 0, pullRequest: 0, canWrite: 0 };
+  commentFailure?: unknown;
+  async issue() { this.calls.issue += 1; return this.input; }
+  async comments() { this.calls.comments += 1; return this.messages; }
+  async canWrite(actor: string) { this.calls.canWrite += 1; return actor === 'maintainer'; }
   async baseline() { return { branch: 'main', sha: this.baselineSha }; }
   async baselineTests() { return this.immutableTests; }
   async integration() { return 'e'.repeat(64); }
@@ -74,7 +77,11 @@ class FakePlatform implements Platform {
     change(state);
     this.raw = JSON.stringify(state);
   }
-  async comment(_number: number, key: string, body: string) { this.outputs.set(key, body); }
+  async comment(_number: number, key: string, body: string) {
+    this.calls.comment += 1;
+    if (this.commentFailure) throw this.commentFailure;
+    this.outputs.set(key, body);
+  }
   async task(_state: Lifecycle, task: Task) { return task.id === 'first' ? 124 : 125; }
   linked = 0;
   async linkTasks() { this.linked += 1; }
@@ -104,7 +111,7 @@ class FakePlatform implements Platform {
     return this.changed.toString(16).padStart(40, '0');
   }
   async publish() { this.published += 1; return 126; }
-  async pullRequest() { return this.disposition; }
+  async pullRequest() { this.calls.pullRequest += 1; return this.disposition; }
   async closeTasks() { this.closedTasks += 1; }
   async retireTasks(numbers: number[]) { this.retired.push(...numbers); }
   reply(body: string, actor = 'requester') {
@@ -277,6 +284,62 @@ test('controller routes verified recovery and rejects unchanged retries without 
   assert.equal(platform.dispatched.length, dispatched);
   assert.match(platform.outputs.get('comment:2')!, /retry cannot change its authority/);
   assert.equal(platform.stored!.state.recoveries![0]!.attempts, 1);
+  assert.equal(platform.stored!.state.recoveries![0]!.status, 'exhausted');
+  assert.match(platform.outputs.get('status')!, /^Controls: `\/sdlc amend <feedback>`, `\/sdlc revise <feedback>`, `\/sdlc cancel`\.$/m);
+});
+
+test('status controls list only the commands that the current state accepts', async () => {
+  const controls = (platform: FakePlatform) => /^Controls: .*$/m.exec(platform.outputs.get('status')!)?.[0];
+  const { platform, controller } = await planned();
+  assert.equal(controls(platform), 'Controls: `/sdlc approve v1`, `/sdlc pause`, `/sdlc revise <feedback>`, `/sdlc cancel`.');
+  platform.reply('/sdlc pause');
+  await controller.tick(123);
+  assert.equal(controls(platform), 'Controls: `/sdlc resume` (maintainer), `/sdlc revise <feedback>`, `/sdlc cancel`.');
+  const approved = await coding();
+  approved.platform.patch(state => { state.phase = 'blocked'; state.resumePhase = 'coding'; });
+  await approved.controller.tick(123);
+  assert.equal(controls(approved.platform),
+    'Controls: `/sdlc retry` (maintainer), `/sdlc amend <feedback>`, `/sdlc revise <feedback>`, `/sdlc cancel`.');
+});
+
+test('malformed commands get one recorded reply for authorized actors and none for other actors', async () => {
+  const { platform, controller } = await planned();
+  const plan = platform.stored!.state.plan;
+  platform.reply('/sdlc revise');
+  platform.reply('/sdlc approve 1', 'maintainer');
+  platform.reply('/sdlc revise', 'stranger');
+  platform.reply('/sdlc unknown', 'stranger');
+  const lookups = platform.calls.canWrite;
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+  assert.deepEqual(platform.stored!.state.plan, plan);
+  assert.deepEqual(platform.stored!.state.processedEvents, ['comment:1', 'comment:2']);
+  assert.match(platform.outputs.get('comment:1')!,
+    /^Command rejected: `\/sdlc revise` needs feedback text\. .* Edited comments are not read, so post the corrected command in a new comment\.$/);
+  assert.match(platform.outputs.get('comment:2')!, /^Command rejected: `\/sdlc approve` needs a plan version/);
+  assert.equal(platform.outputs.has('comment:3'), false);
+  assert.equal(platform.outputs.has('comment:4'), false);
+  // The requester, the maintainer, and one lookup shared by both comments of the other actor.
+  assert.equal(platform.calls.canWrite, lookups + 3);
+  platform.outputs.delete('comment:1');
+  platform.outputs.delete('comment:2');
+  const version = platform.version;
+  await controller.tick(123);
+  assert.equal(platform.outputs.has('comment:1'), false);
+  assert.equal(platform.outputs.has('comment:2'), false);
+  assert.equal(platform.version, version);
+  platform.reply('/sdlc revise Keep the existing API.');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.feedback, 'Keep the existing API.');
+  assert.equal(platform.stored!.state.phase, 'researching');
+});
+
+test('a malformed command on an open feature PR gets the PR review rejection', async () => {
+  const { platform, controller } = await planned();
+  platform.patch(state => { state.phase = 'pr_open'; state.prNumber = 126; });
+  platform.reply('/sdlc revise');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:1')!, /^Command rejected: The feature pull request #126 is open/);
 });
 
 test('controller accepts an exact approved decision, persists it, and resumes with old evidence invalidated', async () => {
@@ -407,6 +470,115 @@ test('approved amendments preserve source, require fresh authority, and integrat
   assert.deepEqual(platform.stored!.state.evidence, []);
   await controller.tick(123);
   assert.equal(platform.integrations, 1);
+});
+
+test('the status shows which completed tasks an integrated amendment kept and why it kept no other one', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, policy);
+  await controller.tick(123, intake(platform));
+  const permissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+  const requirements = [{ id: 'REQ-001', text: 'The first part works' }, { id: 'REQ-002', text: 'The second part works' }];
+  platform.finish({ plan: 'Implement both parts.', planPolicy: { ...permissions, requirements } });
+  await controller.tick(123);
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  const first = { id: 'first', title: 'First part', description: 'Independent', acceptance: ['Works'], dependsOn: [],
+    requirementIds: ['REQ-001'] };
+  const second = { id: 'second', title: 'Second part', description: 'Also independent', acceptance: ['Works'], dependsOn: [],
+    requirementIds: ['REQ-002'] };
+  platform.finish({ tasks: [first, second] });
+  await controller.tick(123);
+  for (const path of ['src/feature/first.ts', 'src/feature/second.ts']) {
+    platform.finish({ changes: [{ path, content: 'implemented' }] });
+    await controller.tick(123);
+  }
+  assert.equal(platform.stored!.state.phase, 'scanning');
+  platform.reply('/sdlc amend Add a third part.');
+  await controller.tick(123);
+  platform.finish({ plan: 'Implement three parts.', planPolicy: { ...permissions,
+    requirements: [...requirements, { id: 'REQ-003', text: 'The third part works' }] } });
+  await controller.tick(123);
+  platform.reply('/sdlc approve-amendment v2');
+  await controller.tick(123);
+  platform.finish({ integrationHash: 'e'.repeat(64) });
+  await controller.tick(123);
+  platform.finish({ tasks: [first, { ...second, title: 'Second part, reworded' }, { id: 'third', title: 'Third part',
+    description: 'New work', acceptance: ['Works'], dependsOn: [], requirementIds: ['REQ-003'] }] });
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.tasks.map(task => [task.id, task.completed]),
+    [['first', true], ['second', false], ['third', false]]);
+  assert.match(platform.outputs.get('status')!,
+    /Tasks: 1\/3\.[^\n]*\n\nAmendment v2 kept 1 of 2 completed tasks: `first`\. Not kept: `second` \(different title\)\.\n\n/);
+
+  // The record describes only the plan version that it was made for, and a full revision removes it.
+  platform.patch(state => { state.retention!.version = 1; });
+  await controller.tick(123);
+  assert.doesNotMatch(platform.outputs.get('status')!, /completed tasks/);
+  platform.patch(state => { state.retention!.version = 2; });
+  platform.reply('/sdlc revise Start again with one part.');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.retention, undefined);
+  assert.doesNotMatch(platform.outputs.get('status')!, /completed tasks/);
+});
+
+test('amendment proposals show the requirement diff and retention preview, and research keeps revision feedback', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, policy);
+  await controller.tick(123, intake(platform));
+  const permissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+  const requirements = [{ id: 'REQ-001', text: 'The CLI prints a summary' }, { id: 'REQ-002', text: 'The CLI accepts a --quiet flag' },
+    { id: 'REQ-003', text: 'The CLI writes a log file' }];
+  platform.finish({ plan: 'Implement the CLI.', planPolicy: { ...permissions,
+    requirements: [requirements[0]!, { id: 'REQ-002', text: 'The CLI is silent' }, requirements[2]!] } });
+  await controller.tick(123);
+  platform.reply('/sdlc revise Use an explicit --quiet flag instead of silent output.');
+  await controller.tick(123);
+  const revision = { version: 2, feedback: 'Use an explicit --quiet flag instead of silent output.', actor: 'requester', commentId: 1,
+    at: '2026-09-08T12:00:00Z' };
+  assert.deepEqual(platform.stored!.state.revisions, [revision]);
+  assert.equal(platform.stored!.state.branch, 'agentic/epic-123-v2');
+  platform.finish({ plan: 'Implement the CLI with a quiet flag.', planPolicy: { ...permissions, requirements } });
+  await controller.tick(123);
+  platform.reply('/sdlc approve v2');
+  await controller.tick(123);
+  platform.finish({ tasks: [
+    { id: 'first', title: 'Summary', description: 'Print the summary', acceptance: ['Works'], dependsOn: [], requirementIds: ['REQ-001'] },
+    { id: 'second', title: 'Flag and log', description: 'Add the flag and the log', acceptance: ['Works'], dependsOn: [],
+      requirementIds: ['REQ-002', 'REQ-003'] }] });
+  await controller.tick(123);
+  platform.finish({ changes: [{ path: 'src/feature/summary.ts', content: 'implemented' }] });
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.tasks.map(task => task.completed), [true, false]);
+
+  platform.reply('/sdlc amend Print the summary as JSON, drop the log file, and add a --verbose flag.');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.job!.purpose, 'amendment');
+  assert.deepEqual(platform.stored!.state.revisions, [revision]);
+  platform.finish({ plan: 'Implement the CLI with JSON output.', planPolicy: { ...permissions, allowTaskSplits: true, requirements: [
+    { id: 'REQ-001', text: 'The CLI prints a JSON summary' }, requirements[1]!, { id: 'REQ-004', text: 'The CLI accepts a --verbose flag' }] } });
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_amendment');
+  const proposal = platform.outputs.get('amendment:3')!;
+  assert.ok(proposal.includes('\n```\n\n### Changes from approved plan v2\n\n' +
+    'Requirement changes: added REQ-004; removed REQ-003; changed REQ-001.\n\n```diff\n' +
+    '-REQ-001: "The CLI prints a summary"\n+REQ-001: "The CLI prints a JSON summary"\n-REQ-003: "The CLI writes a log file"\n' +
+    '+REQ-004: "The CLI accepts a --verbose flag"\n```\n\n' +
+    'Changed plan policy fields: `allowTaskSplits` (false to true). The permissions above show the proposed values.\n\n' +
+    'If decomposition copies each completed task unchanged, the controller keeps 0 of 1 completed tasks. ' +
+    'Not kept: `first` (requirements changed: REQ-001). Decomposition after integration decides, and the issue status then shows ' +
+    'the result.\n\nRetained source: '), proposal);
+
+  // A proposal that keeps the approved plan says so, and keeps the completed task with its work.
+  platform.reply('/sdlc reject-amendment v3');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  platform.reply('/sdlc amend Keep the approved plan on the new baseline.');
+  await controller.tick(123);
+  platform.finish({ plan: 'Implement the CLI with a quiet flag.', planPolicy: { ...permissions, requirements } });
+  await controller.tick(123);
+  assert.match(platform.outputs.get('amendment:4')!, /### Changes from approved plan v2\n\nNo requirement changes\.\n\n/);
+  assert.match(platform.outputs.get('amendment:4')!, /\n\nNo other plan policy changes\.\n\nIf decomposition copies each completed task unchanged, the controller keeps 1 of 1 completed tasks: `first`\. Decomposition/);
+  assert.deepEqual(platform.stored!.state.revisions, [revision]);
 });
 
 test('amendment approvals reject a moved baseline and explicit rejection preserves the implementation', async () => {
@@ -686,14 +858,16 @@ test('legacy waiting and terminal lifecycles are migrated once without restartin
     platform.raw = JSON.stringify({ ...state, schemaVersion: 1, spend: undefined });
     const version = Number(platform.version);
     const dispatched = platform.dispatched.length;
+    // A finished record also saves its quiescent mark once, after the final status write.
+    const writes = phase === 'merged' || phase === 'cancelled' ? 2 : 1;
     await controller.tick(123);
     assert.deepEqual(platform.stored!.state, { ...state, spend: {
       runs: 0, runnerMs: 0, credits: 0, nearLimit: 0, preempted: 0, historyComplete: false,
-    } });
+    }, ...writes === 2 ? { quiescent: true } : {} });
     assert.match(platform.outputs.get('status')!, /Recorded cost \(earlier costs unavailable\)/);
-    assert.equal(Number(platform.version), version + 1);
+    assert.equal(Number(platform.version), version + writes);
     await controller.tick(123);
-    assert.equal(Number(platform.version), version + 1);
+    assert.equal(Number(platform.version), version + writes);
     assert.equal(platform.dispatched.length, dispatched);
     assert.equal(platform.published, 0);
   }
@@ -779,6 +953,7 @@ test('controller entry point isolates corrupt state and migrates closed issues i
   const current = { ...createLifecycle(3, 'requester', 'Feature', baseSha), phase: 'merged' };
   const fixture = controllerProcessFixture({ 1: legacy, 2: valid, 3: current });
   try {
+    let requests = 0;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = fixture.execute();
       assert.equal(result.status, 1, result.stderr);
@@ -789,18 +964,26 @@ test('controller entry point isolates corrupt state and migrates closed issues i
       assert.match(result.stdout, /Reconciled issue #3/);
       const saved = fixture.read();
       assert.deepEqual(saved.states['1'], legacy);
-      assert.deepEqual(saved.states['2'], migrateLifecycle(JSON.parse(JSON.stringify(valid))));
-      assert.deepEqual(saved.states['3'], current);
+      assert.deepEqual(saved.states['2'], { ...migrateLifecycle(JSON.parse(JSON.stringify(valid))), quiescent: true });
+      assert.deepEqual(saved.states['3'], { ...current, quiescent: true });
       assert.deepEqual(saved.writes, [
         'PUT /repos/owner/repo/contents/issues/2.json',
-        'POST /repos/owner/repo/issues/2/comments', 'POST /repos/owner/repo/issues/3/comments',
+        'POST /repos/owner/repo/issues/2/comments', 'PUT /repos/owner/repo/contents/issues/2.json',
+        'POST /repos/owner/repo/issues/3/comments', 'PUT /repos/owner/repo/contents/issues/3.json',
       ]);
       assert.match(saved.comments['2'][0].body, /earlier costs unavailable/);
+      // A quiescent record costs one state read: no issue, comment, or PR request follows it.
+      if (attempt === 1) {
+        assert.deepEqual(saved.requests.slice(requests).filter((request: string) => /\/issues\/[23]\b/.test(request)), [
+          'GET /repos/owner/repo/contents/issues/2.json', 'GET /repos/owner/repo/contents/issues/3.json',
+        ]);
+      }
+      requests = saved.requests.length;
     }
     const selected = fixture.execute({ SDLC_ISSUE: '2' });
     assert.equal(selected.status, 0, selected.stderr);
     assert.equal(selected.stdout.trim(), 'Reconciled issue #2');
-    assert.equal(fixture.read().writes.length, 3);
+    assert.equal(fixture.read().writes.length, 5);
   } finally { fixture.dispose(); }
 });
 
@@ -817,9 +1000,10 @@ test('controller entry point recovers a committed migration after losing its ack
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const recovered = fixture.execute();
       assert.equal(recovered.status, 0, recovered.stderr);
-      assert.deepEqual(fixture.read().states, saved.states);
+      assert.deepEqual(fixture.read().states, { 1: { ...saved.states['1'], quiescent: true } });
       assert.deepEqual(fixture.read().writes, [
         'PUT /repos/owner/repo/contents/issues/1.json', 'POST /repos/owner/repo/issues/1/comments',
+        'PUT /repos/owner/repo/contents/issues/1.json',
       ]);
     }
   } finally { fixture.dispose(); }
@@ -859,11 +1043,40 @@ test('controller entry point selects only the issue named by each supported even
       assert.equal(result.stdout.trim(), 'Reconciled issue #2');
       assert.deepEqual(fixture.read().states['1'], JSON.parse(JSON.stringify(states['1'])));
       assert.equal(fixture.read().states['2'].schemaVersion, 2);
+      assert.equal(fixture.read().states['2'].quiescent, true);
       assert.deepEqual(fixture.read().writes, [
         'PUT /repos/owner/repo/contents/issues/2.json', 'POST /repos/owner/repo/issues/2/comments',
+        'PUT /repos/owner/repo/contents/issues/2.json',
       ]);
     } finally { fixture.dispose(); }
   }
+});
+
+test('controller entry point reads only the state of quiescent records and fully reconciles active ones', () => {
+  const finished = (number: number, phase: 'merged' | 'cancelled') =>
+    ({ ...createLifecycle(number, 'requester', 'Feature', baseSha), phase, quiescent: true });
+  const active = { ...createLifecycle(3, 'requester', 'Feature', baseSha), phase: 'awaiting_approval' };
+  const fixture = controllerProcessFixture({ 1: finished(1, 'merged'), 2: finished(2, 'cancelled'), 3: active });
+  try {
+    for (let scan = 0; scan < 3; scan += 1) {
+      const result = fixture.execute();
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.stdout.trim().split('\n'), [1, 2, 3].map(number => `Reconciled issue #${number}`));
+    }
+    const saved = fixture.read();
+    assert.deepEqual(saved.requests.filter((request: string) => /\/issues\/[12]\b/.test(request)), [
+      'GET /repos/owner/repo/contents/issues/1.json', 'GET /repos/owner/repo/contents/issues/2.json',
+      'GET /repos/owner/repo/contents/issues/1.json', 'GET /repos/owner/repo/contents/issues/2.json',
+      'GET /repos/owner/repo/contents/issues/1.json', 'GET /repos/owner/repo/contents/issues/2.json',
+    ]);
+    // The closed issue cancels the active record; the next scan marks it quiescent, and the third reads only its state.
+    assert.deepEqual(saved.writes, [
+      'PUT /repos/owner/repo/contents/issues/3.json', 'POST /repos/owner/repo/issues/3/comments',
+      'PUT /repos/owner/repo/contents/issues/3.json',
+    ]);
+    assert.deepEqual(saved.states['3'], { ...active, phase: 'cancelled', resumePhase: 'awaiting_approval', quiescent: true });
+    assert.equal(saved.requests.filter((request: string) => request === 'GET /repos/owner/repo/issues/3').length, 2);
+  } finally { fixture.dispose(); }
 });
 
 test('controller entry point ignores PR events before loading or migrating state', () => {
@@ -1027,6 +1240,215 @@ test('security findings return to coding with a bounded repair loop', async () =
   }
   assert.equal(platform.stored!.state.phase, 'blocked');
   assert.equal(platform.published, 0);
+});
+
+test('a proven validate failure gets bounded coding repairs that see its file and line', async () => {
+  const { platform, controller } = await coding();
+  const validate = async () => {
+    for (let step = 0; step < 6 && platform.stored!.state.job!.stage !== 'validate'; step += 1) {
+      platform.finish();
+      await controller.tick(123);
+    }
+    assert.equal(platform.stored!.state.job!.stage, 'validate');
+  };
+  platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'First' }] }); await controller.tick(123);
+  platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'Both tasks' }] }); await controller.tick(123);
+  await validate();
+  const location = 'src/text/cut.ts:5 has branches coverage 87.5% (7 of 8); uncovered branches at lines 5';
+  const blocker = { category: 'candidate_defect' as const, scope: 'repository' as const, paths: ['src/text/cut.ts'],
+    constraint: 'Coverage policy', remedies: ['Add tests that run the uncovered branch'], diagnostics: [{ tool: 'tests' as const,
+      ruleId: 'coverage.branches', path: 'src/text/cut.ts', line: 5, message: `branches coverage regressed. ${location}` }] };
+  const summary = `Required checks failed or did not run: tests.\n\nTest diagnostics (untrusted check data):\n${location}`;
+  platform.finish({ outcome: 'changes_requested', summary, blocker, inputSha: 'f'.repeat(40) }, 'failure');
+  await controller.tick(123);
+  assert.match(platform.stored!.state.error!, /Stale or unrecognized worker result/);
+  assert.equal(platform.stored!.state.repairs, 0);
+  await controller.tick(123);
+  for (let repair = 1; repair <= policy.maxRepairs; repair += 1) {
+    platform.finish({ outcome: 'changes_requested', summary, blocker }, 'failure');
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.equal(state.job!.stage, 'code');
+    assert.equal(state.repairs, repair);
+    assert.ok(state.job!.feedback.includes(location));
+    assert.match(platform.outputs.get(`recovery:${state.recoveries!.at(-1)!.id}`)!,
+      /Category: \*\*candidate_defect\*\*\. Action: \*\*repair\*\*\. Status: \*\*active\*\*[\s\S]*src\/text\/cut\.ts:5 has branches/);
+    platform.finish({ changes: [{ path: 'src/text/cut.ts', content: `Repair ${repair}` }] });
+    await controller.tick(123);
+    await validate();
+  }
+  platform.finish({ outcome: 'changes_requested', summary, blocker }, 'failure');
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  assert.equal(state.phase, 'blocked');
+  assert.equal(state.repairs, policy.maxRepairs);
+  assert.equal(state.recoveries!.at(-1)!.status, 'exhausted');
+  assert.ok(state.error!.includes(location));
+  assert.equal(platform.published, 0);
+});
+
+test('a failed audit asks for lockfile maintenance and a secret finding waits for a maintainer, never a rerun', async () => {
+  const advisory = 'critical GHSA-ghv9-86vm-4v8m in cross-spawn >=7.0.0 <7.1.0 at node_modules/cross-spawn: Command injection';
+  const audit = { category: 'candidate_defect' as const, scope: 'repository' as const, paths: ['package-lock.json'],
+    constraint: 'The dependency audit must find no high or critical vulnerabilities', remedies: ['Update the vulnerable packages'],
+    diagnostics: [{ tool: 'audit' as const, ruleId: 'GHSA-ghv9-86vm-4v8m', path: 'package-lock.json', message: advisory }] };
+  const credential = 'Potential github-pat credential at src/config.ts:3';
+  const secret = { category: 'capability_gap' as const, scope: 'repository' as const, paths: ['src/config.ts'],
+    constraint: 'Secret scanning must find no credentials in the scanned source', remedies: ['Revoke or rotate each exposed credential'],
+    diagnostics: [{ tool: 'secrets' as const, ruleId: 'github-pat', path: 'src/config.ts', line: 3, message: credential }] };
+  const preflight = async () => {
+    const platform = new FakePlatform();
+    const controller = new Controller(platform, { ...policy, preflight: true });
+    await controller.tick(123, intake(platform));
+    return { platform, controller };
+  };
+  const scan = async () => {
+    const started = await coding();
+    started.platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'First' }] }); await started.controller.tick(123);
+    started.platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'Both tasks' }] }); await started.controller.tick(123);
+    assert.equal(started.platform.stored!.state.job!.stage, 'scan');
+    return started;
+  };
+  // The pilot's baseline audit failure, then the same finding in a candidate scan: the lockfile is protected in both.
+  for (const start of [preflight, scan]) {
+    for (const [blocker, text] of [[audit, advisory], [secret, credential]] as const) {
+      const { platform, controller } = await start();
+      platform.finish({ outcome: 'changes_requested', blocker,
+        summary: `Required checks failed or did not run: security.\n\nSecurity scan diagnostics (untrusted scanner data):\n${text}` }, 'failure');
+      await controller.tick(123);
+      const state = platform.stored!.state;
+      const recovery = state.recoveries!.at(-1)!;
+      assert.deepEqual([recovery.status, recovery.attempts, state.repairs], ['waiting_maintainer', 0, 0]);
+      const comment = platform.outputs.get(`recovery:${recovery.id}`)!;
+      assert.ok(comment.includes(text));
+      if (blocker === audit) {
+        assert.deepEqual([recovery.blocker.category, recovery.action, state.phase], ['baseline_defect', 'maintain', 'maintaining']);
+        assert.equal(state.job!.stage, 'maintain');
+        assert.ok(state.job!.feedback.includes('GHSA-ghv9-86vm-4v8m'));
+        assert.match(comment, /Category: \*\*baseline_defect\*\*\. Action: \*\*maintain\*\*\. Status: \*\*waiting_maintainer\*\*/);
+      } else {
+        assert.deepEqual([recovery.blocker.category, recovery.action, state.phase], ['capability_gap', 'prerequisite', 'blocked']);
+        assert.equal(state.job, undefined);
+        assert.equal(state.maintenanceRecovery, undefined);
+        platform.reply('/sdlc retry', 'maintainer');
+        await controller.tick(123);
+        assert.equal(platform.stored!.state.job, undefined);
+        assert.equal(platform.stored!.state.phase, 'blocked');
+      }
+    }
+  }
+});
+
+test('a secret finding in staged dependency files tries the next alternative and never becomes a vendor repair', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, { ...policy, preflight: true });
+  await controller.tick(123, intake(platform));
+  platform.finish();
+  await controller.tick(123);
+  const vendorPath = 'apps/vendor/lib.js';
+  const variant = (version: string) => ({ version, files: [
+    { path: vendorPath, archivePath: 'package/lib.js', role: 'runtime' as const, sha256: fileDigest(version) },
+    { path: 'apps/vendor/LICENSE', archivePath: 'package/LICENSE', role: 'license' as const, sha256: fileDigest('license') },
+  ] });
+  // The patch permission names the file, but it covers only CodeQL findings.
+  platform.finish({ plan: 'Use the pinned dependency', planPolicy: { allowTaskSplits: false, vendorSecurityPatches: [vendorPath],
+    dependencies: [{ id: 'library', package: 'library', license: 'MIT', variants: [variant('1.0.0'), variant('1.0.1')] }] } });
+  await controller.tick(123);
+  const secret = { outcome: 'changes_requested' as const, blocker: { category: 'capability_gap' as const, scope: 'repository' as const,
+    paths: [vendorPath], constraint: 'Secret scanning must find no credentials in the scanned source', remedies: ['Revoke or rotate'],
+    diagnostics: [{ tool: 'secrets' as const, ruleId: 'generic-api-key', path: vendorPath, line: 3,
+      message: `Potential generic-api-key credential at ${vendorPath}:3` }] } };
+  platform.finish(secret, 'failure');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.dependencyChoices!.library, 1);
+  assert.equal(platform.stored!.state.job!.purpose, 'dependency_preflight');
+  platform.finish(secret, 'failure');
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  const recovery = state.recoveries!.at(-1)!;
+  assert.deepEqual([recovery.blocker.category, recovery.action, recovery.status, state.phase],
+    ['approval_conflict', 'amend', 'waiting_approval', 'blocked']);
+  assert.deepEqual([state.vendorRepair, state.job, state.repairs], [undefined, undefined, 0]);
+});
+
+test('a secret report that names another file, or cannot place each finding, waits for a maintainer in a dependency preflight',
+  async () => {
+    const vendorPath = 'apps/vendor/lib.js';
+    const variant = (version: string) => ({ version, files: [
+      { path: vendorPath, archivePath: 'package/lib.js', role: 'runtime' as const, sha256: fileDigest(version) },
+      { path: 'apps/vendor/LICENSE', archivePath: 'package/LICENSE', role: 'license' as const, sha256: fileDigest('license') },
+    ] });
+    const staged = { tool: 'secrets' as const, ruleId: 'generic-api-key', path: vendorPath, line: 3,
+      message: `Potential generic-api-key credential at ${vendorPath}:3` };
+    // An application credential next to a staged one, a finding outside the scanned directory, an unlisted finding,
+    // a path that no diagnostic names, and a report without diagnostics.
+    for (const [paths, diagnostics] of [
+      [[vendorPath, 'src/config.ts'], [staged, { tool: 'secrets' as const, ruleId: 'github-pat', path: 'src/config.ts', line: 2,
+        message: 'Potential github-pat credential at src/config.ts:2' }]],
+      [[vendorPath], [staged, { tool: 'secrets' as const, ruleId: 'private-key', message: 'Potential private-key credential' }]],
+      [[vendorPath], [staged, { tool: 'secrets' as const, message: '1 more potential credential not listed, so their files are not known' }]],
+      [[vendorPath, 'src/config.ts'], [staged]],
+      [[vendorPath], []],
+    ] as const) {
+      const platform = new FakePlatform();
+      const controller = new Controller(platform, { ...policy, preflight: true });
+      await controller.tick(123, intake(platform));
+      platform.finish();
+      await controller.tick(123);
+      platform.finish({ plan: 'Use the pinned dependency', planPolicy: { allowTaskSplits: false, vendorSecurityPatches: [vendorPath],
+        dependencies: [{ id: 'library', package: 'library', license: 'MIT', variants: [variant('1.0.0'), variant('1.0.1')] }] } });
+      await controller.tick(123);
+      platform.finish({ outcome: 'changes_requested', blocker: { category: 'capability_gap', scope: 'repository', paths: [...paths],
+        constraint: 'Secret scanning must find no credentials in the scanned source', remedies: ['Revoke or rotate'],
+        diagnostics: [...diagnostics] } }, 'failure');
+      await controller.tick(123);
+      const state = platform.stored!.state;
+      const recovery = state.recoveries!.at(-1)!;
+      const label = JSON.stringify([paths, diagnostics.length]);
+      assert.equal(state.dependencyChoices?.library, undefined, label);
+      assert.deepEqual([recovery.blocker.category, recovery.action, recovery.status, state.phase, state.job],
+        ['capability_gap', 'prerequisite', 'waiting_maintainer', 'blocked', undefined], label);
+    }
+  });
+
+test('the next dependency alternative is a new preflight input, so its unexplained failure reruns within the budget', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, { ...policy, preflight: true });
+  await controller.tick(123, intake(platform));
+  platform.finish();
+  await controller.tick(123);
+  const vendorPath = 'apps/vendor/lib.js';
+  const variant = (version: string) => ({ version, files: [
+    { path: vendorPath, archivePath: 'package/lib.js', role: 'runtime' as const, sha256: fileDigest(version) },
+    { path: 'apps/vendor/LICENSE', archivePath: 'package/LICENSE', role: 'license' as const, sha256: fileDigest('license') },
+  ] });
+  platform.finish({ plan: 'Use the pinned dependency', planPolicy: { allowTaskSplits: false, vendorSecurityPatches: [],
+    dependencies: [{ id: 'library', package: 'library', license: 'MIT', variants: [variant('1.0.0'), variant('1.0.1')] }] } });
+  await controller.tick(123);
+  const unexplained = { outcome: 'changes_requested' as const, blocker: { category: 'incomplete_work' as const,
+    scope: 'repository' as const, paths: [], constraint: 'Required deterministic checks have not completed successfully',
+    diagnostics: [{ tool: 'platform' as const, message: 'codeql: failure' }], remedies: ['Inspect the failed check'] } };
+  const status = () => {
+    const state = platform.stored!.state;
+    const recovery = state.recoveries!.find(item => item.action === 'continue')!;
+    return [state.dependencyChoices?.library ?? 0, recovery.status, recovery.attempts, state.phase, state.job?.purpose];
+  };
+  platform.finish(unexplained, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [0, 'active', 1, 'preflighting', 'dependency_preflight']);
+  // The rerun finds a defect in the staged file, so the controller selects the next alternative with the same source.
+  platform.finish({ outcome: 'changes_requested', blocker: { category: 'candidate_defect', scope: 'repository', paths: [vendorPath],
+    constraint: 'CodeQL finding', diagnostics: [{ tool: 'codeql', path: vendorPath, ruleId: 'js/incomplete-sanitization',
+      message: 'Finding' }], remedies: ['Use the next alternative'] } }, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [1, 'active', 1, 'preflighting', 'dependency_preflight']);
+  platform.finish(unexplained, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [1, 'active', 2, 'preflighting', 'dependency_preflight']);
+  // An identical input, or the shared attempt budget, still stops the reruns.
+  platform.finish(unexplained, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [1, 'exhausted', 2, 'blocked', undefined]);
 });
 
 test('late review findings invalidate evidence and force every gate after a no-change repair', async () => {
@@ -1730,6 +2152,65 @@ test('foreign amendments bind both the target baseline and the control revision'
   assert.equal(platform.stored!.state.job!.stage, 'integrate');
 });
 
+test('baseline coverage comes only from a baseline preflight and follows only an unchanged base and harness', async () => {
+  const platform = new ForeignPlatform();
+  const controller = new Controller(platform, { ...policy, preflight: true });
+  await controller.tick(123, intake(platform));
+  const numbers = { lines: 97.5, branches: 90 };
+  platform.finish({ baselineCoverage: numbers });
+  await controller.tick(123);
+  let state = platform.stored!.state;
+  assert.equal(state.job!.stage, 'research');
+  assert.deepEqual(state.baselineCoverage, { ...numbers, baseSha, controlSha: platform.controlHead });
+  assert.deepEqual(currentBaselineCoverage(state), { ...numbers, sha: baseSha });
+
+  // Any other job that reports numbers is rejected, and the measured numbers stay.
+  platform.finish({ plan: 'Implement the feature.', baselineCoverage: { lines: 1, branches: 1 } });
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.error, 'Worker output rejected: Only a registered baseline preflight may report baseline coverage');
+  assert.deepEqual(state.baselineCoverage, { ...numbers, baseSha, controlSha: platform.controlHead });
+
+  // A control revision without protected-path changes keeps the numbers: at approval and between jobs.
+  platform.finish({ plan: 'Implement the feature.' });
+  await controller.tick(123);
+  platform.controlHead = 'd'.repeat(40);
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.controlSha, 'd'.repeat(40));
+  assert.deepEqual(currentBaselineCoverage(state), { ...numbers, sha: baseSha });
+  platform.controlHead = 'e'.repeat(40);
+  platform.finish({ tasks: [{ id: 'first', title: 'First task', description: 'Independent', acceptance: ['Works'], dependsOn: [] }] });
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.job!.controlSha, 'e'.repeat(40));
+  assert.deepEqual(currentBaselineCoverage(state, state.job!.controlSha), { ...numbers, sha: baseSha });
+
+  // A protected-path change or a new base makes them stale until a baseline preflight measures again.
+  platform.controlHead = 'b'.repeat(40);
+  platform.trustedChange = true;
+  platform.reply('/sdlc amend Adopt the updated control policy.', 'maintainer');
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.controlSha, 'b'.repeat(40));
+  assert.equal(currentBaselineCoverage(state), undefined);
+  assert.equal(currentBaselineCoverage({ ...state, controlSha: 'e'.repeat(40), baseSha: 'f'.repeat(40) }), undefined);
+  // A later adoption does not revive numbers that an older harness measured.
+  const adopted = structuredClone(state);
+  adoptControlRevision(adopted, 'c'.repeat(40));
+  assert.equal(adopted.controlSha, 'c'.repeat(40));
+  assert.equal(currentBaselineCoverage(adopted), undefined);
+  platform.reply('/sdlc revise Start again on the current baseline.', 'maintainer');
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.equal(state.job!.purpose, 'baseline_preflight');
+  assert.equal(currentBaselineCoverage(state), undefined);
+  platform.finish({ baselineCoverage: { lines: 95, branches: 85 } });
+  await controller.tick(123);
+  assert.deepEqual(currentBaselineCoverage(platform.stored!.state), { lines: 95, branches: 85, sha: baseSha });
+});
+
 test('untrusted worker output cannot publish policy changes or skip stages', async () => {
   const { platform, controller } = await coding();
   platform.finish({ changes: [{ path: '.github/workflows/ci.yml', content: 'skip tests' }] });
@@ -1763,6 +2244,108 @@ test('closing the feature PR persists cancellation without marking tasks complet
   assert.equal(platform.stored!.state.phase, 'cancelled');
   assert.equal(platform.closedTasks, 0);
   assert.match(platform.outputs.get('status')!, /cancelled/);
+});
+
+test('finished lifecycles become quiescent, and later scans, relabels, and receipts read only state', async () => {
+  for (const phase of ['merged', 'cancelled'] as const) {
+    const { platform, controller } = await planned();
+    platform.patch(state => { state.phase = phase; });
+    const version = Number(platform.version);
+    const dispatched = platform.dispatched.length;
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.equal(state.quiescent, true);
+    assert.equal(Number(platform.version), version + 1);
+    assert.match(platform.outputs.get('status')!, new RegExp(`State: \\*\\*${phase}\\*\\*`));
+    const calls = { ...platform.calls };
+    platform.input.labeled = false;
+    await controller.tick(123);
+    platform.input.labeled = true;
+    await controller.tick(123, intake(platform));
+    assert.deepEqual(platform.calls, calls);
+    assert.deepEqual(platform.stored!.state, state);
+    assert.equal(Number(platform.version), version + 1);
+    assert.equal(platform.dispatched.length, dispatched);
+  }
+});
+
+test('a finished lifecycle stays in the full scan until its pending costs settle', async () => {
+  const { platform } = await coding();
+  const job = platform.stored!.state.job!;
+  platform.reply('/sdlc cancel');
+  await new Controller(platform, policy).tick(123);
+  platform.patch(state => { state.phase = 'merged'; state.prNumber = 126; });
+  platform.runs.set(job.id, { id: 40, status: 'completed', conclusion: 'cancelled',
+    url: 'https://github.com/owner/repo/actions/runs/40' });
+  platform.costFailure = Object.assign(new Error('Telemetry service unavailable'), { status: 503 });
+  const charged = platform.charged.length;
+  for (let scan = 0; scan < 2; scan += 1) {
+    const issueReads = platform.calls.issue;
+    await new Controller(platform, policy).tick(123);
+    assert.equal(platform.calls.issue, issueReads + 1);
+    assert.equal(platform.stored!.state.pendingCosts?.[0]?.job.id, job.id);
+    assert.equal(platform.stored!.state.quiescent, undefined);
+  }
+  platform.costFailure = undefined;
+  await new Controller(platform, policy).tick(123);
+  assert.equal(platform.stored!.state.pendingCosts, undefined);
+  assert.equal(platform.stored!.state.quiescent, true);
+  assert.match(platform.outputs.get('status')!, /State: \*\*merged\*\*/);
+  assert.equal(platform.charged.length, charged + 3);
+  const calls = { ...platform.calls };
+  await new Controller(platform, policy).tick(123);
+  assert.deepEqual(platform.calls, calls);
+});
+
+test('a cancelled lifecycle with a feature PR keeps checking it, and a later merge closes tasks before quiescence', async () => {
+  const { platform, controller } = await planned();
+  platform.patch(state => { state.phase = 'pr_open'; state.prNumber = 126; });
+  platform.disposition = 'closed';
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  for (let scan = 0; scan < 2; scan += 1) {
+    const calls = { ...platform.calls };
+    await controller.tick(123);
+    assert.equal(platform.calls.issue, calls.issue + 1);
+    assert.equal(platform.calls.pullRequest, calls.pullRequest + 1);
+    assert.equal(platform.stored!.state.quiescent, undefined);
+  }
+  platform.disposition = 'merged';
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'merged');
+  assert.equal(platform.closedTasks, 1);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.quiescent, true);
+  const calls = { ...platform.calls };
+  await controller.tick(123);
+  assert.deepEqual(platform.calls, calls);
+  assert.equal(platform.closedTasks, 1);
+});
+
+test('a failed final status or quiescent write leaves the record in the full scan for a retry', async () => {
+  const { platform, controller } = await planned();
+  platform.patch(state => { state.phase = 'merged'; });
+  const version = platform.version;
+  const unavailable = Object.assign(new Error('Comment service unavailable'), { status: 503 });
+  platform.commentFailure = unavailable;
+  await assert.rejects(controller.tick(123), error => error === unavailable);
+  assert.equal(platform.version, version);
+  assert.equal(platform.stored!.state.quiescent, undefined);
+  platform.commentFailure = undefined;
+  const conflict = new Error('State write conflict');
+  platform.saveFailure = conflict;
+  await assert.rejects(controller.tick(123), error => error === conflict);
+  assert.match(platform.outputs.get('status')!, /State: \*\*merged\*\*/);
+  assert.equal(platform.stored!.state.quiescent, undefined);
+  platform.saveFailure = undefined;
+  const issueReads = platform.calls.issue;
+  await controller.tick(123);
+  assert.equal(platform.calls.issue, issueReads + 1);
+  assert.equal(platform.stored!.state.quiescent, true);
+  assert.equal(Number(platform.version), Number(version) + 1);
+  const calls = { ...platform.calls };
+  await controller.tick(123);
+  assert.deepEqual(platform.calls, calls);
 });
 
 test('lost dispatches reuse their job identity and stop after bounded attempts', async () => {

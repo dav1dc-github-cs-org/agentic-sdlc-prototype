@@ -284,7 +284,15 @@ publication rechecks the complete patch, budgets, baseline, and approved pins.
 
 For `job.purpose: amendment`, research the exact `state.amendment` request,
 retained source, new baseline, and previous plan. Propose a narrowly changed plan;
-do not approve it. Keep unchanged requirement IDs and text byte-for-byte.
+do not approve it. The previous approved plan, `state.amendment.previousPlan`,
+takes precedence over the issue text in `state.amendment.request`, because it
+records decisions that the issue text does not have. `state.revisions` gives
+the feedback of each accepted `/sdlc revise`. The previous approved plan is
+newer than all of that feedback and keeps the decisions of approved amendments,
+which `state.revisions` does not record, so where they conflict, keep the plan.
+Change only the requirements that the amendment feedback names, and keep every
+other requirement ID and text byte-for-byte. In `summary`, list each changed,
+added, or removed requirement ID, or state that no requirement changed.
 If baseline and retained application files conflict, an optional
 `planPolicy.integrationResolutions` may contain exact `path`, `baseSha`,
 `sourceSha`, `targetSha` (Git blob SHAs, null when absent), and `content` (null
@@ -292,6 +300,16 @@ for deletion). Propose only actual unprotected application-file conflicts, not
 baseline tests or unrelated edits. A maintainer must approve these replacements;
 the integration worker rejects stale blob identities. Keep the entire structured
 plan policy under 16000 serialized characters, including resolutions.
+For decomposition after an integrated amendment, `state.amendment.status` is
+`integrated` and `state.amendment.tasks` holds the earlier tasks. Copy each of
+them that has `completed: true` with its `id`, `title`, `description`,
+`acceptance`, `dependsOn`, and `requirementIds` byte-for-byte, unless the
+approved amendment changes the scope of that task. The controller keeps the
+work of a completed task only for an exact copy whose dependencies stay
+complete and whose requirements keep their text; it runs every other task
+again. Add new tasks for new work, and give a new requirement to a completed
+task only when that task must run again. In `summary`, name each completed task
+that you did not copy, with the reason.
 For `job.purpose: dependency_repair`, repair only the declared dependency files
 already staged by the trusted worker. No application work or manifest changes
 are permitted until the controller's follow-up preflight passes.
@@ -320,6 +338,28 @@ install script, report a `capability_gap`. Before you collect your result,
 delete output from your checks that Git does not ignore, such as a coverage
 report.
 
+For research, coding, and testing, know the coverage gate. The validate stage
+measures coverage with the trusted c8 configuration in `control/`, not with the
+scripts of `source/`, over the files that `policy.sourcePaths` selects.
+Candidate coverage must meet `policy.coverage.lines` and
+`policy.coverage.branches`, and it must not drop more than
+`policy.coverage.maxDrop` points below the baseline. `capabilities.coverage`
+gives these rules. Its `baseline` gives the measured numbers for the current
+base commit when a trusted job measured them; the gate measures again and does
+not use these numbers. The source's own scripts can use weaker thresholds, so a
+passing `npm run verify` does not prove that the gate passes. Remove a branch
+that no input can reach. When the type checker needs a fallback for an index
+that is in range, use a form with no runtime branch. Otherwise, add a test that
+reaches each new branch. Do not add coverage-ignore hints such as
+`/* c8 ignore next */`, and do not change the lines that an existing hint hides:
+the gate rejects a hint that hides a line that the baseline does not hide.
+Tests must not write, move, or delete a file that `policy.sourcePaths` selects;
+the gate also rejects a test run that changes one. Write test data to a
+temporary directory.
+Research states these rules in the plan's verification approach. A test job that
+finds a new branch that no test can reach reports `changes_requested` with a
+`candidate_defect` blocker that names the file and the line.
+
 For coding, implement only the task matching `job.taskId`, or address
 `job.feedback` when the task ID is null. Do not expand the approved plan. Inspect
 dependency task results and follow the existing source conventions. Run focused
@@ -329,6 +369,10 @@ controller. Do not push branches, create PRs, close issues, or publish comments.
 Research may consult repository evidence and allowlisted public documentation.
 Cite the sources actually consulted. If required information or network access
 is unavailable, report the limitation; do not fabricate research.
+`state.revisions` lists the feedback of each accepted `/sdlc revise`, oldest
+first, with the plan version that it requested. Keep the decisions of earlier
+feedback unless newer feedback or the amendment request changes them. For an
+amendment, the previous approved plan takes precedence over all of that feedback.
 
 ## Return Contract
 
@@ -339,7 +383,9 @@ For successful research, also include `plan`, a Markdown string under 24000
 characters. For successful decomposition, include `tasks`, an array with at
 most the policy's task limit. Each task has `id` (lowercase letters, digits and
 hyphens), `title`, `description`, `acceptance` (nonempty string array), and
-`dependsOn` (task ID array). Do not include approval, credentials, or authority
+`dependsOn` (task ID array). When the approved plan has `policy.requirements`,
+each applicable task also has `requirementIds`, and the tasks together name
+every approved requirement ID exactly. Do not include approval, credentials, or authority
 fields. Do not report success if you could not complete the assigned work.
 
 For a non-passing result, include `blocker` with `category` (`transient`,

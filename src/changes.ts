@@ -18,6 +18,18 @@ export function isProtectedPath(path: string, policy: Policy): boolean {
     policy.protectedPaths.some(pattern => posix.matchesGlob(normalized, pattern.toLowerCase()));
 }
 
+export function isSafePath(path: string): boolean {
+  return /^[a-zA-Z0-9_./-]+$/.test(path) && !path.startsWith('/') &&
+    !path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git');
+}
+
+// Test-check diagnostics name only paths a coding repair may edit, so a candidate failure never routes to baseline maintenance.
+export function isRepairableSourcePath(path: string, policy: Policy): boolean {
+  return path.length <= 240 && isSafePath(path) && !isTestPath(path, policy) && !isProtectedPath(path, policy);
+}
+
+export interface BaselineCoverage { lines: number; branches: number; sha: string }
+
 export interface Capabilities {
   stage: Stage;
   canProposeChanges: boolean;
@@ -27,14 +39,19 @@ export interface Capabilities {
   docsPaths: string[];
   maxFiles: number;
   maxChangeBytes: number;
+  // The trusted test gate. The baseline is present only while it describes the current base under the trusted harness.
+  coverage: { sourcePaths: string[]; minimum: { lines: number; branches: number }; maxDrop: number; baseline?: BaselineCoverage };
 }
 
-export function describeCapabilities(stage: Stage, policy: Policy, baselineTests: readonly string[]): Capabilities {
+export function describeCapabilities(stage: Stage, policy: Policy, baselineTests: readonly string[],
+  baselineCoverage?: BaselineCoverage): Capabilities {
   return {
     stage, canProposeChanges: ['code', 'test', 'document'].includes(stage),
     protectedPaths: [...new Set(['.github/**', '.sdlc*', '**/AGENTS.md', ...policy.protectedPaths])],
     immutableTests: [...new Set(baselineTests)].sort(), testPaths: policy.testPaths, docsPaths: policy.docsPaths,
     maxFiles: policy.maxFiles, maxChangeBytes: policy.maxChangeBytes,
+    coverage: { sourcePaths: policy.sourcePaths, minimum: { lines: policy.coverage.lines, branches: policy.coverage.branches },
+      maxDrop: policy.coverage.maxDrop, ...(baselineCoverage ? { baseline: { ...baselineCoverage } } : {}) },
   };
 }
 
@@ -94,10 +111,7 @@ export function validateChanges(changes: Change[], stage: Stage, policy: Policy,
   let bytes = 0;
   for (const change of changes) {
     const path = change.path;
-    if (!/^[a-zA-Z0-9_./-]+$/.test(path) || path.startsWith('/') ||
-        path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
-      throw new Error(`Unsafe file path: ${path}`);
-    }
+    if (!isSafePath(path)) throw new Error(`Unsafe file path: ${path}`);
     const normalized = path.toLowerCase();
     if (seen.has(normalized)) throw new Error('Duplicate or case-colliding file paths');
     if ([...seen].some(previous => normalized.startsWith(`${previous}/`) || previous.startsWith(`${normalized}/`))) {

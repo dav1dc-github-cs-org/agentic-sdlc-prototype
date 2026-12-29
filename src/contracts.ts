@@ -126,7 +126,7 @@ export const blockerSchema = z.object({
   paths: z.array(text.max(240)).max(30),
   constraint: text.max(2000),
   diagnostics: z.array(z.object({
-    tool: z.enum(['codeql', 'tests', 'platform', 'policy']),
+    tool: z.enum(['codeql', 'tests', 'audit', 'secrets', 'platform', 'policy']),
     message: text.max(2000),
     ruleId: text.max(160).optional(),
     path: text.max(240).optional(),
@@ -143,6 +143,10 @@ export const delegatedDecisionSchema = z.object({
 }).strict();
 export type DelegatedDecision = z.infer<typeof delegatedDecisionSchema>;
 
+export const coverageNumbersSchema = z.object({
+  lines: z.number().finite().min(0).max(100), branches: z.number().finite().min(0).max(100),
+}).strict();
+
 const reportObjectSchema = z.object({
   jobId: z.string().regex(/^\d+-\d+$/),
   inputSha: shaSchema,
@@ -154,14 +158,18 @@ const reportObjectSchema = z.object({
   planPolicy: planPolicySchema.optional(),
   split: z.array(stepSchema).min(2).max(12).optional(),
   integrationHash: hashSchema.optional(),
+  baselineCoverage: coverageNumbersSchema.optional(),
   maintenanceChanges: z.array(changeSchema).min(1).max(30).optional(),
   tasks: z.array(taskSchema).max(12).optional(),
   changes: z.array(changeSchema).max(60).default([]),
 }).strict();
-export const workerReportSchema = reportObjectSchema.omit({ jobId: true, inputSha: true, changes: true });
+// Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors.
+export const workerReportSchema = reportObjectSchema.omit({ jobId: true, inputSha: true, changes: true, baselineCoverage: true });
 export const reportSchema = reportObjectSchema.refine(report => report.outcome !== 'pass' || report.blocker === undefined,
   'Passing reports cannot contain unresolved blockers').refine(report => report.split === undefined ||
     report.outcome === 'blocked' && report.blocker?.category === 'incomplete_work', 'Splits require an incomplete-work blocker')
+  .refine(report => report.baselineCoverage === undefined || report.outcome === 'pass',
+    'Baseline coverage requires a passing check result')
   .refine(report => report.decision === undefined ||
     report.outcome === 'blocked' && report.blocker?.category === 'decision_required',
   'Delegated decisions require a blocked report with a decision-required blocker')
@@ -336,6 +344,11 @@ export const lifecycleSchema = z.object({
     patchedSha256: hashSchema, planHash: hashSchema, jobId: jobSchema.shape.id, inputSha: shaSchema, outputSha: shaSchema }).strict()).max(30).optional(),
   amendment: amendmentSchema.optional(),
   amendmentHistory: z.array(amendmentDecisionSchema).max(40).optional(),
+  retention: z.object({ version: numberSchema, kept: z.array(taskIdSchema).max(12),
+    dropped: z.array(z.object({ id: taskIdSchema, reasons: z.array(text.max(300)).min(1).max(4) }).strict()).max(12) }).strict().optional(),
+  revisions: z.array(z.object({ version: numberSchema, feedback: text.max(24000), actor: text.max(100), commentId: numberSchema,
+    at: z.iso.datetime() }).strict()).max(20).refine(items => items.reduce((total, item) => total + item.feedback.length, 0) <= 24000,
+  'Revision history exceeds its size budget').optional(),
   decisionHistory: z.array(delegatedDecisionRecordSchema).max(100).refine(items =>
     new Set(items.map(item => `${item.job.planHash}:${item.grantId}`)).size === items.length,
   'Duplicate delegated decision for plan grant').optional(),
@@ -343,10 +356,12 @@ export const lifecycleSchema = z.object({
   planVersion: numberSchema.optional(),
   preflight: z.object({ kind: z.enum(['baseline', 'dependencies', 'installed']), sourceSha: shaSchema,
     resumePhase: z.enum(['researching', 'awaiting_approval', 'awaiting_amendment', 'decomposing']) }).strict().optional(),
+  baselineCoverage: coverageNumbersSchema.extend({ baseSha: shaSchema, controlSha: shaSchema }).strict().optional(),
   vendorRepair: jobSchema.shape.id.optional(),
   maintenanceRecovery: jobSchema.shape.id.optional(),
   feedback: z.string().max(24000), resumePhase: phaseSchema.optional(), error: z.string().max(12000).optional(),
   prNumber: numberSchema.optional(),
+  quiescent: z.literal(true).optional(),
 }).strict() satisfies z.ZodType<Lifecycle>;
 
 const storedLifecycleSchema = z.discriminatedUnion('schemaVersion', [
@@ -354,9 +369,10 @@ const storedLifecycleSchema = z.discriminatedUnion('schemaVersion', [
   lifecycleSchema.extend({ schemaVersion: z.literal(1), target: z.never().optional(), spend: spendSchema.optional(), pendingCosts: z.never().optional(),
     usageHistory: z.never().optional(), recoveries: z.never().optional(), retryAt: z.never().optional(),
     dependencyChoices: z.never().optional(), dependencyPatches: z.never().optional(),
-    amendment: z.never().optional(), amendmentHistory: z.never().optional(), decisionHistory: z.never().optional(),
-    preflight: z.never().optional(), vendorRepair: z.never().optional(),
-    maintenanceRecovery: z.never().optional(), planVersion: z.never().optional() }),
+    amendment: z.never().optional(), amendmentHistory: z.never().optional(), retention: z.never().optional(), revisions: z.never().optional(),
+    decisionHistory: z.never().optional(),
+    preflight: z.never().optional(), baselineCoverage: z.never().optional(), vendorRepair: z.never().optional(),
+    maintenanceRecovery: z.never().optional(), planVersion: z.never().optional(), quiescent: z.never().optional() }),
 ]);
 
 export function migrateLifecycle(input: unknown): Lifecycle {
