@@ -315,8 +315,9 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
     splitTask(state, job, report.split);
     recovery.action = 'split';
   }
+  // A dependency alternative or a probed commit changes the staged bytes without a new source, so the key binds both.
   const actionKey = digest({ inputSha: job.inputSha, controlSha: job.controlSha, planHash: job.planHash,
-    action: recovery.action, changes: report.changes });
+    executionHash: job.executionHash, probeSha: job.probeSha, action: recovery.action, changes: report.changes });
   const automatic = ['retry', 'repair', 'continue', 'split'].includes(recovery.action);
   // Deterministic checks give the same result for the same input, so neither a repair nor a check rerun may repeat one.
   const deterministic = recovery.action === 'repair' ||

@@ -1411,6 +1411,46 @@ test('a secret report that names another file, or cannot place each finding, wai
     }
   });
 
+test('the next dependency alternative is a new preflight input, so its unexplained failure reruns within the budget', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, { ...policy, preflight: true });
+  await controller.tick(123, intake(platform));
+  platform.finish();
+  await controller.tick(123);
+  const vendorPath = 'apps/vendor/lib.js';
+  const variant = (version: string) => ({ version, files: [
+    { path: vendorPath, archivePath: 'package/lib.js', role: 'runtime' as const, sha256: fileDigest(version) },
+    { path: 'apps/vendor/LICENSE', archivePath: 'package/LICENSE', role: 'license' as const, sha256: fileDigest('license') },
+  ] });
+  platform.finish({ plan: 'Use the pinned dependency', planPolicy: { allowTaskSplits: false, vendorSecurityPatches: [],
+    dependencies: [{ id: 'library', package: 'library', license: 'MIT', variants: [variant('1.0.0'), variant('1.0.1')] }] } });
+  await controller.tick(123);
+  const unexplained = { outcome: 'changes_requested' as const, blocker: { category: 'incomplete_work' as const,
+    scope: 'repository' as const, paths: [], constraint: 'Required deterministic checks have not completed successfully',
+    diagnostics: [{ tool: 'platform' as const, message: 'codeql: failure' }], remedies: ['Inspect the failed check'] } };
+  const status = () => {
+    const state = platform.stored!.state;
+    const recovery = state.recoveries!.find(item => item.action === 'continue')!;
+    return [state.dependencyChoices?.library ?? 0, recovery.status, recovery.attempts, state.phase, state.job?.purpose];
+  };
+  platform.finish(unexplained, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [0, 'active', 1, 'preflighting', 'dependency_preflight']);
+  // The rerun finds a defect in the staged file, so the controller selects the next alternative with the same source.
+  platform.finish({ outcome: 'changes_requested', blocker: { category: 'candidate_defect', scope: 'repository', paths: [vendorPath],
+    constraint: 'CodeQL finding', diagnostics: [{ tool: 'codeql', path: vendorPath, ruleId: 'js/incomplete-sanitization',
+      message: 'Finding' }], remedies: ['Use the next alternative'] } }, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [1, 'active', 1, 'preflighting', 'dependency_preflight']);
+  platform.finish(unexplained, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [1, 'active', 2, 'preflighting', 'dependency_preflight']);
+  // An identical input, or the shared attempt budget, still stops the reruns.
+  platform.finish(unexplained, 'failure');
+  await controller.tick(123);
+  assert.deepEqual(status(), [1, 'exhausted', 2, 'blocked', undefined]);
+});
+
 test('late review findings invalidate evidence and force every gate after a no-change repair', async () => {
   const { platform, controller } = await coding();
   platform.finish({ changes: [{ path: 'feature.txt', content: 'First' }] });

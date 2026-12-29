@@ -1013,6 +1013,13 @@ stores them in its blocker. Records without them load unchanged. Older strict
 readers reject a record that has them, so drain older runs before deployment
 and retain both values in any rollback.
 
+The attempted-action keys of a recovery now also bind each job's
+`executionHash` and probe SHA. The keys stay opaque strings, so no field
+changes and no record is rewritten. A key stored before the upgrade does not
+match a new key, so a recovery that is active during the upgrade can get one
+more automatic attempt. The `maxJobAttempts` and `maxRepairs` budgets still
+apply.
+
 For an existing installation:
 
 1. Set `SDLC_ENABLED=false`. Wait for running controller and worker jobs to
@@ -1278,7 +1285,10 @@ A secret finding in staged bytes also selects the next alternative, but only
 when every finding of the scan names a staged dependency file. A report that
 also names another file, or that cannot name the file of each finding, waits
 for a maintainer instead. Patch permission never covers a secret finding, so if
-all alternatives fail, a new decision is required.
+all alternatives fail, a new decision is required. A failed check without a
+structured cause reruns the same alternative once. The next alternative is a
+new input, so the same failure can rerun it too. All alternatives share one
+`maxJobAttempts` budget.
 
 An explicit `vendorSecurityPatches` list can permit fixes only to named pinned
 non-license files with a registered CodeQL finding. Before approval, the controller

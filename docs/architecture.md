@@ -948,7 +948,9 @@ flowchart TD
   repairs, continuations and splits are bounded by fingerprint, stage, task/step,
   global jobs and repairs. Identical deterministic repairs stop without another
   inference, and a deterministic check stage reruns an identical input only
-  once. Task-local blockers permit unrelated ready tasks; repository trust
+  once. An identical input has the same source, trusted revision, plan,
+  execution breakdown, and probed commit, so the next dependency alternative is
+  a new input. Task-local blockers permit unrelated ready tasks; repository trust
   failures do not. Retry and continuation resume the original registered stage;
   only coding repairs and approved coding steps route to coding. Invalid recovery
   payloads consume bounded worker failures.
