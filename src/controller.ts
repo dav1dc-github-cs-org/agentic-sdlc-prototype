@@ -535,14 +535,18 @@ export class Controller {
     }
     if (state.preflight?.kind === 'dependencies' && report.blocker) {
       const paths = report.blocker.paths;
-      if (advanceDependency(state, paths)) {
+      const files = new Set(selectedDependencies(state).flatMap(({ variant }) => variant.files.map(file => file.path)));
+      // A credential in any other file waits for a maintainer. The validator lists a diagnostic without a path for a
+      // finding that it cannot place or list, so a secret report is the dependency's only when each diagnostic names one.
+      const elsewhere = report.blocker.category === 'capability_gap' && (!report.blocker.diagnostics.length ||
+        report.blocker.diagnostics.some(item => !item.path || !files.has(item.path)) || paths.some(path => !files.has(path)));
+      if (!elsewhere && advanceDependency(state, paths)) {
         state.job = undefined;
         state.feedback = report.summary;
         await this.platform.save(record);
         return;
       }
       const planPolicy = dependencyPlan(state);
-      const files = new Set(selectedDependencies(state).flatMap(({ variant }) => variant.files.map(file => file.path)));
       if (paths.length && paths.every(path => files.has(path) && planPolicy?.vendorSecurityPatches.includes(path)) &&
           report.blocker.diagnostics.length && report.blocker.diagnostics.every(item => item.tool === 'codeql')) {
         const resume = state.preflight.resumePhase;
@@ -562,7 +566,7 @@ export class Controller {
         await this.platform.save(record);
         return;
       }
-      if (paths.some(path => files.has(path))) report.blocker = { ...report.blocker, category: 'approval_conflict',
+      if (!elsewhere && paths.some(path => files.has(path))) report.blocker = { ...report.blocker, category: 'approval_conflict',
         constraint: 'The proposed dependency failed preflight and has no approved passing alternative or security-patch permission' };
     }
     if (report.decision) {

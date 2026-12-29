@@ -218,6 +218,28 @@ test('secret findings name the rule and location, never the secret, and wait for
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('a secret report that cannot list every finding ends with a diagnostic without a path', () => {
+  const finding = (index: number, Description = 'Generic API Key') =>
+    ({ RuleID: 'generic-api-key', File: `apps/vendor/file-${index}.js`, StartLine: 1, Description });
+  const many = failure(() => validateSecrets(Array.from({ length: 25 }, (_, index) => finding(index % 2))));
+  assert.ok(many instanceof ScannerFailure);
+  assert.equal(many.blocker.diagnostics.length, 20);
+  assert.ok(many.blocker.diagnostics.slice(0, 19).every(item => item.path));
+  assert.deepEqual(many.blocker.diagnostics[19], { tool: 'secrets', message: '6 more potential credentials not listed, so their files are not known' });
+  assert.deepEqual(many.blocker.paths, ['apps/vendor/file-0.js', 'apps/vendor/file-1.js']);
+  assert.match(many.message, /\n5 additional diagnostics omitted\.$/);
+  // Quotes double in JSON, so long descriptions shrink the list below 20; the note still follows it within the limit.
+  const long = failure(() => validateSecrets(Array.from({ length: 20 }, (_, index) => finding(index, '"'.repeat(900)))));
+  assert.ok(long instanceof ScannerFailure);
+  const encoded = JSON.stringify(long.blocker);
+  assert.ok(encoded.length <= 32_000);
+  assert.deepEqual(blockerSchema.parse(JSON.parse(encoded)), long.blocker);
+  const listed = long.blocker.diagnostics.length - 1;
+  assert.ok(listed > 1 && listed < 19);
+  assert.deepEqual(long.blocker.diagnostics[listed],
+    { tool: 'secrets', message: `${20 - listed} more potential credentials not listed, so their files are not known` });
+});
+
 test('audit and secret entry points report the lockfile that npm read or the scanned file', () => {
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-security-entry-'));
   const output = join(directory, 'github-output.txt');

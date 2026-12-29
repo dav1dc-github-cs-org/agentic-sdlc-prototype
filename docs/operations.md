@@ -1108,7 +1108,7 @@ attempt fingerprints before another job is dispatched.
 | `incomplete_work` | Continue the original registered stage, or execute an explicitly permitted acceptance-preserving coding split; a deterministic check stage reruns an identical input only once |
 | `approval_conflict` | Prepare an amendment only for an already approved plan when no ready work or pending amendment prevents it and the trusted head is current; otherwise wait for a decision |
 | `decision_required` | Use an exact unused option only when the approved plan contains a matching grant; otherwise use the human amendment path |
-| `capability_gap` | Wait for a maintainer prerequisite; do not treat protected paths or missing tools as baseline defects or dispatch maintenance; a secret-scan finding uses this route unless it names only staged dependency files |
+| `capability_gap` | Wait for a maintainer prerequisite; do not treat protected paths or missing tools as baseline defects or dispatch maintenance; a secret-scan finding uses this route unless every finding names only staged dependency files |
 | `baseline_defect` | Prepare a separate maintainer patch for the exact diagnosed files; a failed dependency audit uses this route because the policy protects lockfiles |
 | `unsafe_output` | Reject without applying changes or bypassing a gate |
 
@@ -1274,9 +1274,11 @@ The manifest audit still audits the lockfile; it does not pretend to inventory
 vendored files. Up to three explicitly proposed dependency variants may be
 preflighted in order. Human approval binds the alternatives and their pins.
 If all fail and no patch permission was proposed, a new decision is required.
-A secret finding in staged bytes also selects the next alternative. Patch
-permission never covers it, so if all alternatives fail, a new decision is
-required.
+A secret finding in staged bytes also selects the next alternative, but only
+when every finding of the scan names a staged dependency file. A report that
+also names another file, or that cannot name the file of each finding, waits
+for a maintainer instead. Patch permission never covers a secret finding, so if
+all alternatives fail, a new decision is required.
 
 An explicit `vendorSecurityPatches` list can permit fixes only to named pinned
 non-license files with a registered CodeQL finding. Before approval, the controller
@@ -1400,7 +1402,9 @@ receipt never clears an earlier incomplete-history warning. Turning
   approved plan exists. The controller never sends a secret finding to a coding
   repair or a maintenance proposal. In a dependency preflight, a finding only
   in staged dependency files selects the next approved alternative instead; see
-  [Dependency Preflight](#dependency-preflight).
+  [Dependency Preflight](#dependency-preflight). A report that also names
+  another file, or that has a diagnostic without a path, still waits for a
+  maintainer.
 5. If the repair worker failed without a result, inspect its `agent` and
   `sdlc-cost` artifacts. Compare recorded inference usage and proxy failures
   with the per-run cap before changing authentication or billing. The compiler

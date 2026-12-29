@@ -1371,6 +1371,46 @@ test('a secret finding in staged dependency files tries the next alternative and
   assert.deepEqual([state.vendorRepair, state.job, state.repairs], [undefined, undefined, 0]);
 });
 
+test('a secret report that names another file, or cannot place each finding, waits for a maintainer in a dependency preflight',
+  async () => {
+    const vendorPath = 'apps/vendor/lib.js';
+    const variant = (version: string) => ({ version, files: [
+      { path: vendorPath, archivePath: 'package/lib.js', role: 'runtime' as const, sha256: fileDigest(version) },
+      { path: 'apps/vendor/LICENSE', archivePath: 'package/LICENSE', role: 'license' as const, sha256: fileDigest('license') },
+    ] });
+    const staged = { tool: 'secrets' as const, ruleId: 'generic-api-key', path: vendorPath, line: 3,
+      message: `Potential generic-api-key credential at ${vendorPath}:3` };
+    // An application credential next to a staged one, a finding outside the scanned directory, an unlisted finding,
+    // a path that no diagnostic names, and a report without diagnostics.
+    for (const [paths, diagnostics] of [
+      [[vendorPath, 'src/config.ts'], [staged, { tool: 'secrets' as const, ruleId: 'github-pat', path: 'src/config.ts', line: 2,
+        message: 'Potential github-pat credential at src/config.ts:2' }]],
+      [[vendorPath], [staged, { tool: 'secrets' as const, ruleId: 'private-key', message: 'Potential private-key credential' }]],
+      [[vendorPath], [staged, { tool: 'secrets' as const, message: '1 more potential credential not listed, so their files are not known' }]],
+      [[vendorPath, 'src/config.ts'], [staged]],
+      [[vendorPath], []],
+    ] as const) {
+      const platform = new FakePlatform();
+      const controller = new Controller(platform, { ...policy, preflight: true });
+      await controller.tick(123, intake(platform));
+      platform.finish();
+      await controller.tick(123);
+      platform.finish({ plan: 'Use the pinned dependency', planPolicy: { allowTaskSplits: false, vendorSecurityPatches: [vendorPath],
+        dependencies: [{ id: 'library', package: 'library', license: 'MIT', variants: [variant('1.0.0'), variant('1.0.1')] }] } });
+      await controller.tick(123);
+      platform.finish({ outcome: 'changes_requested', blocker: { category: 'capability_gap', scope: 'repository', paths: [...paths],
+        constraint: 'Secret scanning must find no credentials in the scanned source', remedies: ['Revoke or rotate'],
+        diagnostics: [...diagnostics] } }, 'failure');
+      await controller.tick(123);
+      const state = platform.stored!.state;
+      const recovery = state.recoveries!.at(-1)!;
+      const label = JSON.stringify([paths, diagnostics.length]);
+      assert.equal(state.dependencyChoices?.library, undefined, label);
+      assert.deepEqual([recovery.blocker.category, recovery.action, recovery.status, state.phase, state.job],
+        ['capability_gap', 'prerequisite', 'waiting_maintainer', 'blocked', undefined], label);
+    }
+  });
+
 test('late review findings invalidate evidence and force every gate after a no-change repair', async () => {
   const { platform, controller } = await coding();
   platform.finish({ changes: [{ path: 'feature.txt', content: 'First' }] });

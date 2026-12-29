@@ -706,7 +706,12 @@ diagnostics. They give the rule, the file, the line, and the configured
 description, never the match or the secret. A `capability_gap` waits for a
 maintainer, so no coding repair or maintenance proposal receives a secret
 finding. In a dependency preflight, a finding only in staged dependency files
-selects the next approved alternative instead, as a CodeQL finding does. The
+selects the next approved alternative instead, as a CodeQL finding does. This
+applies only when every `secrets` diagnostic names a staged dependency file.
+The validator lists at most 20 diagnostics; when it cannot list a finding or
+place it in the scanned directory, that report includes a diagnostic without a
+path. Such a report, or one that also names another file, waits for a
+maintainer, because the unknown finding can be an application credential. The
 secret step still fails when Gitleaks itself fails. An audit that cannot run
 gives only text diagnostics and keeps the generic blocker. The result job
 accepts a security blocker only when the security job failed, and only in these

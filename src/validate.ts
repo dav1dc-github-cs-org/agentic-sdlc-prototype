@@ -173,7 +173,9 @@ export function validateSecrets(input: unknown, directory = '.'): void {
   throw checkFailure(`Secret scanning found ${count(findings.length, 'potential credential')}`, diagnostics, findings.length,
     'Secret scanning must find no credentials in the scanned source',
     ['Revoke or rotate each exposed credential, then remove it through a reviewed change',
-      'Continue with /sdlc revise, or with /sdlc amend when an approved plan exists'], 'capability_gap');
+      'Continue with /sdlc revise, or with /sdlc amend when an approved plan exists'], 'capability_gap',
+    // A diagnostic without a path shows that the list does not place every finding, so no dependency route can apply.
+    omitted => ({ tool: 'secrets', message: `${count(omitted, 'more potential credential')} not listed, so their files are not known` }));
 }
 
 const clean = (value: string, limit: number) => value.replace(/\s+/g, ' ').trim().slice(0, limit);
@@ -189,15 +191,20 @@ function relativeTo(directory: string, path: string): string | undefined {
 }
 
 function checkFailure(header: string, found: Diagnostic[], total: number, constraint: string, remedies: string[],
-  category: Blocker['category'] = 'candidate_defect'): ScannerFailure {
+  category: Blocker['category'] = 'candidate_defect', unlisted?: (omitted: number) => Diagnostic): ScannerFailure {
   const diagnostics = found.slice(0, 20);
   const blocker = (): Blocker => ({ category, scope: 'repository',
     paths: [...new Set(diagnostics.flatMap(item => item.path ? [item.path] : []))].sort(), constraint, diagnostics, remedies });
   // The check result discards an encoded blocker above 32,000 characters, so the list shrinks instead.
   while (diagnostics.length > 1 && JSON.stringify(blocker()).length > 30_000) diagnostics.pop();
   const omitted = total - diagnostics.length;
-  return new ScannerFailure(`${header}\n${diagnostics.map(item => item.message).join('\n')}` +
-    (omitted > 0 ? `\n${omitted} additional diagnostics omitted.` : ''), blocker());
+  const message = `${header}\n${diagnostics.map(item => item.message).join('\n')}` +
+    (omitted > 0 ? `\n${omitted} additional diagnostics omitted.` : '');
+  if (unlisted && omitted > 0) {
+    if (diagnostics.length === 20) diagnostics.pop();
+    diagnostics.push(unlisted(total - diagnostics.length));
+  }
+  return new ScannerFailure(message, blocker());
 }
 
 function typecheckFailure(output: string, policy: Policy): ScannerFailure | undefined {

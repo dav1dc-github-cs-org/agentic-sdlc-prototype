@@ -183,8 +183,9 @@ is unavailable. It remains a maintainer prerequisite even if the report names
 protected files; it is never converted into a trusted-baseline repair. After a
 maintainer supplies the prerequisite, use `/sdlc amend ...` or `/sdlc revise ...`
 as appropriate. This avoids asking an agent to repair the controller or its
-trusted harness. A secret-scan finding is also a `capability_gap`, unless it
-is only in staged dependency files. No agent receives it as a repair.
+trusted harness. A secret-scan finding is also a `capability_gap`, unless every
+finding of the scan is only in staged dependency files. No agent receives it as
+a repair.
 
 Workers use the same path checker as publication. Their context names the actual
 immutable baseline tests, and `node control/src/worker.ts check <path>...` checks
