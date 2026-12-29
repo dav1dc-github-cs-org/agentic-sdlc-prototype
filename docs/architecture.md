@@ -726,7 +726,9 @@ lines and branches. Coverage gaps that the candidate added come before gaps that
 the baseline already had. A diagnostic names a path only when a coding repair
 may change that file, so a failing immutable test asks for a source repair and
 never for baseline maintenance. A baseline failure, timeout, signal, or unparsed
-output has no structured cause. The tests job runs candidate code, which can
+output has no structured cause. This includes a test timeout and a test file
+that a signal stopped, which Node reports as failed tests in a run that c8 ends
+normally. The tests job runs candidate code, which can
 write that job's outputs. The result job therefore accepts its blocker only when
 the tests job failed, not when it was cancelled or skipped. The blocker must
 also be a repository-wide `candidate_defect` with only `tests` diagnostics and

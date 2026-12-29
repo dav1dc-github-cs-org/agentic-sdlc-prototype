@@ -360,6 +360,29 @@ test('test diagnostics stay within the blocker contract and omit expected failur
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('a test timeout or a test process that a signal stopped is not a proven candidate defect', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-diagnose-unproven-'));
+  try {
+    const unproven = { ...baselineFiles,
+      'test/slow.test.ts': 'import test from "node:test";\ntest("slow work", { timeout: 100 }, async () => {\n' +
+        '  await new Promise(resolve => setTimeout(resolve, 1000));\n});\n',
+      'test/stopped.test.ts': 'import test from "node:test";\ntest("stopped work", () => { process.kill(process.pid, "SIGKILL"); });\n' };
+    // c8 itself exits normally with status 1, so only the TAP records show that no assertion failed.
+    const unclassified = failure(() => runTestSuite(project(join(directory, 'unproven'), unproven), policy,
+      join(directory, 'unproven-reports'), true));
+    assert.ok(!(unclassified instanceof ScannerFailure));
+    assert.match(String(unclassified), /Typecheck or test execution failed/);
+    // Next to an ordinary failure, the diagnostics name only that failure.
+    const mixed = failure(() => runTestSuite(project(join(directory, 'mixed'), { ...unproven,
+      'test/wrong.test.ts': 'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("wrong", () => assert.equal(1, 2));\n' }),
+    policy, join(directory, 'mixed-reports'), true));
+    assert.ok(mixed instanceof ScannerFailure);
+    assert.match(mixed.message, /^Candidate tests failed: 1 failing test\n/);
+    assert.deepEqual(mixed.blocker.diagnostics.map(item => item.message.replace(/:3:\d+:/, ':3:')),
+      ['Test "wrong" failed at test/wrong.test.ts:3: Expected values to be strictly equal: 1 !== 2']);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('coverage diagnostics name the gaps that the candidate added before older gaps', () => {
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-diagnose-gaps-'));
   try {

@@ -246,9 +246,10 @@ function testFailure(tap: string, directory: string, policy: Policy): ScannerFai
         else if (key && line.startsWith(`${indent}  `)) fields.set(key, `${fields.get(key)}\n${line.slice(indent.length + 2)}`);
       }
     }
-    // Node reports a parent of failed subtests, and a test cancelled with its parent, in addition to the cause.
-    if (/ # TODO\b/i.test(heading[2]!) ||
-        ['subtestsFailed', 'cancelledByParent'].includes(unquote(fields.get('failureType') ?? ''))) continue;
+    // Node reports a parent of failed subtests, and a test cancelled with its parent, in addition to the cause. A test
+    // timeout and a test process that a signal stopped do not prove a candidate defect, even when c8 exits normally.
+    if (/ # TODO\b/i.test(heading[2]!) || unquote(fields.get('signal') ?? '') ||
+        ['subtestsFailed', 'cancelledByParent', 'testTimeoutFailure'].includes(unquote(fields.get('failureType') ?? ''))) continue;
     total += 1;
     if (diagnostics.length >= 20) continue;
     const name = [...parents.slice(0, Math.floor(heading[1]!.length / 4)), unescape(heading[2]!)].join(' > ');

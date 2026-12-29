@@ -1446,7 +1446,9 @@ every gate runs again.
   `sdlc-coverage` artifact. It keeps the `lcov.info` and `tests.tap` reports of
   both suites.
 5. A baseline failure, a timeout, a signal, or output that the validator cannot
-  parse has no structured cause. The check reports `incomplete_work`, which
+  parse has no structured cause. Node reports a test timeout, and a test file
+  that a signal stopped, as a failed test; the validator ignores those records.
+  The check reports `incomplete_work`, which
   reruns the same input once and then blocks. Repair the baseline or the
   environment through a reviewed change, then continue as in
   [Blocked Scan Repairs](#blocked-scan-repairs).
