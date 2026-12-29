@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, globSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, globSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { isRepairableSourcePath } from './changes.ts';
+import { isRepairableSourcePath, isSafePath } from './changes.ts';
 import { policySchema, type Blocker, type Policy } from './contracts.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,13 +45,54 @@ export function validateCoverage(baseline: unknown, candidate: unknown, policy: 
   if (failure) throw new Error(failure.message);
 }
 
-export function validateAudit(input: unknown): void {
+export function validateAudit(input: unknown, lockfile = 'package-lock.json'): void {
   const report = z.object({ metadata: z.object({ vulnerabilities: z.object({
     high: z.number().int().nonnegative(), critical: z.number().int().nonnegative(),
-  }) }) }).parse(input);
-  if (report.metadata.vulnerabilities.high || report.metadata.vulnerabilities.critical) {
-    throw new Error('Dependency audit found high or critical vulnerabilities');
+  }) }) }).safeParse(input);
+  if (!report.success) {
+    const failure = z.object({ error: z.object({ code: z.string().optional(), summary: z.string() }) }).safeParse(input);
+    throw new Error(failure.success ? clean(`Dependency audit could not run: ${failure.data.error.code ?? 'error'}: ` +
+      failure.data.error.summary, 1000) : 'Dependency audit report is malformed');
   }
+  const { high, critical } = report.data.metadata.vulnerabilities;
+  if (!high && !critical) return;
+  const entries = z.object({ vulnerabilities: z.record(z.string(), z.unknown()) }).safeParse(input);
+  const found = new Map<string, { rank: number; name: string; id: string; diagnostic: Diagnostic }>();
+  for (const value of Object.values(entries.success ? entries.data.vulnerabilities : {})) {
+    const entry = vulnerableSchema.safeParse(value);
+    if (!entry.success) continue;
+    const nodes = entry.data.nodes.slice(0, 3).join(', ');
+    // A string names a vulnerable dependency with its own entry; only an advisory object describes a finding.
+    for (const via of entry.data.via) {
+      const advisory = advisorySchema.safeParse(via);
+      if (!advisory.success) continue;
+      const { severity, title = 'untitled advisory', url = '', source = 'unknown', range } = advisory.data;
+      const name = advisory.data.name ?? entry.data.name;
+      const id = /GHSA(?:-[0-9a-z]{4}){3}/i.exec(url)?.[0] ?? `npm-advisory-${source}`;
+      found.set(`${id} ${name}`, { rank: severity === 'critical' ? 0 : 1, name, id, diagnostic: {
+        tool: 'audit', ruleId: clean(id, 160), path: lockfile,
+        message: clean(`${severity} ${id} in ${name}${range ? ` ${range}` : ''}${nodes ? ` at ${nodes}` : ''}: ${title}` +
+          fixText(entry.data.fixAvailable), 1000) } });
+    }
+  }
+  const diagnostics = [...found.values()].sort((first, second) => first.rank - second.rank ||
+    first.name.localeCompare(second.name) || first.id.localeCompare(second.id)).map(item => item.diagnostic);
+  if (!diagnostics.length) diagnostics.push({ tool: 'audit', path: lockfile, message: 'The audit report lists no high or critical advisory' });
+  throw checkFailure(`Dependency audit found ${count(high + critical, 'package')} with high or critical vulnerabilities in ${lockfile}`,
+    diagnostics, diagnostics.length, 'The dependency audit must find no high or critical vulnerabilities',
+    ['Update the vulnerable packages in the lockfile to fixed versions and rerun the same audit policy']);
+}
+
+const loose = <T extends z.ZodType>(schema: T) => schema.optional().catch(undefined);
+const advisorySchema = z.object({ severity: z.enum(['critical', 'high']), name: loose(z.string()), title: loose(z.string()),
+  url: loose(z.string()), source: loose(z.union([z.number(), z.string()])), range: loose(z.string()) });
+const vulnerableSchema = z.object({ name: z.string(), via: z.array(z.unknown()), nodes: z.array(z.string()).catch([]),
+  fixAvailable: loose(z.union([z.boolean(), z.object({ name: z.string(), version: z.string(), isSemVerMajor: z.boolean().optional() })])) });
+
+function fixText(fix: z.infer<typeof vulnerableSchema>['fixAvailable']): string {
+  if (fix === true) return '; npm audit fix can update it within the declared ranges';
+  if (fix === false) return '; no fix is available';
+  return fix ? `; the fix requires ${fix.name}@${fix.version}${fix.isSemVerMajor ? ', a major version change' : ''}` : '';
 }
 
 export function validateSarif(input: unknown): void {
@@ -111,9 +152,28 @@ export function validateSarif(input: unknown): void {
   }
 }
 
-export function validateSecrets(input: unknown): void {
+const findingSchema = z.object({ RuleID: loose(z.string()), Description: loose(z.string()), File: loose(z.string()),
+  StartLine: loose(z.number().int().positive()) });
+
+export function validateSecrets(input: unknown, directory = '.'): void {
   const findings = z.array(z.unknown()).parse(input);
-  if (findings.length) throw new Error(`Secret scanning found ${findings.length} potential credentials`);
+  if (!findings.length) return;
+  // Only the rule, the location, and the configured description are read: the redacted match and secret stay in the report.
+  const diagnostics = findings.map((item): Diagnostic => {
+    const parsed = findingSchema.safeParse(item);
+    const finding = parsed.success ? parsed.data : {};
+    const rule = clean(finding.RuleID ?? '', 160) || 'unknown rule';
+    const file = finding.File === undefined ? undefined : relativeTo(directory, resolve(finding.File));
+    const line = finding.StartLine;
+    return { tool: 'secrets', ruleId: rule,
+      ...(file !== undefined && file.length <= 240 && isSafePath(file) ? { path: file, ...(line ? { line } : {}) } : {}),
+      message: clean(`Potential ${rule} credential${file === undefined ? '' : ` at ${file}${line ? `:${line}` : ''}`}` +
+        (finding.Description ? `: ${finding.Description}` : ''), 1000) };
+  });
+  throw checkFailure(`Secret scanning found ${count(findings.length, 'potential credential')}`, diagnostics, findings.length,
+    'Secret scanning must find no credentials in the scanned source',
+    ['Revoke or rotate each exposed credential, then remove it through a reviewed change',
+      'Continue with /sdlc revise, or with /sdlc amend when an approved plan exists'], 'capability_gap');
 }
 
 const clean = (value: string, limit: number) => value.replace(/\s+/g, ' ').trim().slice(0, limit);
@@ -128,9 +188,10 @@ function relativeTo(directory: string, path: string): string | undefined {
   return undefined;
 }
 
-function checkFailure(header: string, found: Diagnostic[], total: number, constraint: string, remedies: string[]): ScannerFailure {
+function checkFailure(header: string, found: Diagnostic[], total: number, constraint: string, remedies: string[],
+  category: Blocker['category'] = 'candidate_defect'): ScannerFailure {
   const diagnostics = found.slice(0, 20);
-  const blocker = (): Blocker => ({ category: 'candidate_defect', scope: 'repository',
+  const blocker = (): Blocker => ({ category, scope: 'repository',
     paths: [...new Set(diagnostics.flatMap(item => item.path ? [item.path] : []))].sort(), constraint, diagnostics, remedies });
   // The check result discards an encoded blocker above 32,000 characters, so the list shrinks instead.
   while (diagnostics.length > 1 && JSON.stringify(blocker()).length > 30_000) diagnostics.pop();
@@ -369,8 +430,12 @@ if (import.meta.main) {
       for (const file of files) validateSarif(JSON.parse(readFileSync(join(directory, file), 'utf8')));
     }, 'CodeQL validation failed');
   } else if (command === 'audit') {
-    validateAudit(JSON.parse(readFileSync(process.argv[3]!, 'utf8')));
+    // npm audits the shrinkwrap file when the source has one, so the diagnostics name the file that npm read.
+    const source = process.argv[4];
+    const lockfile = source && existsSync(join(source, 'npm-shrinkwrap.json')) ? 'npm-shrinkwrap.json' : 'package-lock.json';
+    reportFailure(() => validateAudit(JSON.parse(readFileSync(process.argv[3]!, 'utf8')), lockfile), 'Dependency audit validation failed');
   } else if (command === 'secrets') {
-    validateSecrets(JSON.parse(readFileSync(process.argv[3]!, 'utf8')));
+    reportFailure(() => validateSecrets(JSON.parse(readFileSync(process.argv[3]!, 'utf8')), process.argv[4]),
+      'Secret scan validation failed');
   } else throw new Error('Expected tests, sarif, audit, or secrets');
 }

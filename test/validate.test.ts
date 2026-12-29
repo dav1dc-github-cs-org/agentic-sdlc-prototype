@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { blockerSchema, policySchema } from '../src/contracts.ts';
 import { coverageFailures, runTestSuite, ScannerFailure, validateAudit, validateCoverage, validateSarif, validateSecrets, validateTests } from '../src/validate.ts';
@@ -43,10 +43,53 @@ const failure = (action: () => unknown) => {
   assert.fail('Expected the check to fail');
 };
 
-test('dependency audit cannot pass with missing data or high-severity vulnerabilities', () => {
+test('dependency audit cannot pass, and its findings name the lockfile and each high or critical advisory', () => {
   assert.doesNotThrow(() => validateAudit({ metadata: { vulnerabilities: { high: 0, critical: 0 } } }));
-  assert.throws(() => validateAudit({ metadata: { vulnerabilities: { high: 1, critical: 0 } } }), /vulnerabilities/);
-  assert.throws(() => validateAudit({ error: 'Network unavailable' }));
+  // Shaped like npm 11 output: a dependent names the vulnerable package as a string, and only advisories are findings.
+  const advisory = (source: number, severity: string, id: string, title: string, range: string) => ({ source, name: 'cross-spawn',
+    dependency: 'cross-spawn', title, url: `https://github.com/advisories/${id}`, severity, cwe: [], cvss: { score: 0 }, range });
+  const fix = { name: 'c8', version: '13.0.0', isSemVerMajor: true };
+  const report = { auditReportVersion: 2, vulnerabilities: {
+    'cross-spawn': { name: 'cross-spawn', severity: 'critical', isDirect: false, effects: ['foreground-child'], range: '7.0.0 - 7.1.0',
+      nodes: ['node_modules/cross-spawn'], fixAvailable: fix, via: [
+        advisory(1, 'high', 'GHSA-3xgq-45jj-v275', 'Regular Expression Denial of Service (ReDoS) in cross-spawn', '>=7.0.0 <7.0.5'),
+        advisory(2, 'critical', 'GHSA-ghv9-86vm-4v8m', 'Command injection\nwhen spawning batch files', '>=7.0.0 <7.1.0'),
+        advisory(3, 'moderate', 'GHSA-2222-3333-4444', 'A moderate finding', '<8.0.0')] },
+    'foreground-child': { name: 'foreground-child', severity: 'critical', isDirect: false, via: ['cross-spawn'], effects: ['c8'],
+      range: '3.0.0 - 3.3.1', nodes: ['node_modules/foreground-child'], fixAvailable: fix },
+    'brace-expansion': { name: 'brace-expansion', severity: 'high', isDirect: true, effects: [], range: '<2.0.2',
+      nodes: ['node_modules/brace-expansion'], fixAvailable: false,
+      via: [{ source: 4, name: 'brace-expansion', title: 'Unbounded expansion', severity: 'high', range: '<2.0.2' }] },
+  }, metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 1, critical: 2, total: 3 } } };
+  const found = failure(() => validateAudit(report));
+  assert.ok(found instanceof ScannerFailure);
+  assert.deepEqual(blockerSchema.parse(found.blocker), found.blocker);
+  assert.deepEqual([found.blocker.category, found.blocker.scope, found.blocker.paths], ['candidate_defect', 'repository', ['package-lock.json']]);
+  assert.deepEqual(found.blocker.diagnostics.map(({ tool, ruleId, path }) => [tool, ruleId, path]), [
+    ['audit', 'GHSA-ghv9-86vm-4v8m', 'package-lock.json'], ['audit', 'npm-advisory-4', 'package-lock.json'],
+    ['audit', 'GHSA-3xgq-45jj-v275', 'package-lock.json']]);
+  assert.equal(found.message, 'Dependency audit found 3 packages with high or critical vulnerabilities in package-lock.json\n' +
+    'critical GHSA-ghv9-86vm-4v8m in cross-spawn >=7.0.0 <7.1.0 at node_modules/cross-spawn: Command injection when spawning ' +
+    'batch files; the fix requires c8@13.0.0, a major version change\n' +
+    'high npm-advisory-4 in brace-expansion <2.0.2 at node_modules/brace-expansion: Unbounded expansion; no fix is available\n' +
+    'high GHSA-3xgq-45jj-v275 in cross-spawn >=7.0.0 <7.0.5 at node_modules/cross-spawn: Regular Expression Denial of Service ' +
+    '(ReDoS) in cross-spawn; the fix requires c8@13.0.0, a major version change');
+  const shrinkwrap = failure(() => validateAudit(report, 'npm-shrinkwrap.json'));
+  assert.ok(shrinkwrap instanceof ScannerFailure);
+  assert.deepEqual(shrinkwrap.blocker.paths, ['npm-shrinkwrap.json']);
+  const summary = failure(() => validateAudit({ metadata: { vulnerabilities: { high: 1, critical: 0 } } }));
+  assert.ok(summary instanceof ScannerFailure);
+  assert.deepEqual(summary.blocker.diagnostics, [{ tool: 'audit', path: 'package-lock.json',
+    message: 'The audit report lists no high or critical advisory' }]);
+  for (const [input, message] of [
+    [{ error: { code: 'ENOLOCK', summary: 'This command requires an existing lockfile.' } },
+      'Dependency audit could not run: ENOLOCK: This command requires an existing lockfile.'],
+    [{ error: 'Network unavailable' }, 'Dependency audit report is malformed'],
+  ] as const) {
+    const unclassified = failure(() => validateAudit(input));
+    assert.ok(unclassified instanceof Error && !(unclassified instanceof ScannerFailure));
+    assert.equal(unclassified.message, message);
+  }
 });
 
 test('CodeQL findings are evaluated from rule metadata, not agent opinion', () => {
@@ -144,10 +187,71 @@ test('CodeQL entry point emits JSON-encoded failure diagnostics without passing 
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('secret findings and malformed scanner output block the gate', () => {
+test('secret findings name the rule and location, never the secret, and wait for a maintainer', () => {
   assert.doesNotThrow(() => validateSecrets([]));
-  assert.throws(() => validateSecrets([{ RuleID: 'credential' }]), /potential credentials/);
   assert.throws(() => validateSecrets({ success: true }));
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-secrets-'));
+  try {
+    const source = join(directory, 'source');
+    const finding = { Description: 'GitHub Personal Access Token', StartLine: 3, EndLine: 3, StartColumn: 9, EndColumn: 52,
+      Match: 'token = "ghp_exampleCredentialValue"', Secret: 'ghp_exampleCredentialValue', Entropy: 4.8 };
+    const result = failure(() => validateSecrets([
+      { ...finding, RuleID: 'github-pat', File: relative(process.cwd(), join(source, 'src/config.ts')) },
+      { ...finding, RuleID: 'generic-api-key', File: join(source, 'docs/release notes.md'), StartLine: 7 },
+      { ...finding, RuleID: 'private-key', File: join(directory, 'elsewhere.pem') },
+      'not a finding',
+    ], source));
+    assert.ok(result instanceof ScannerFailure);
+    assert.deepEqual([result.blocker.category, result.blocker.scope, result.blocker.paths], ['capability_gap', 'repository', ['src/config.ts']]);
+    assert.deepEqual(result.blocker.diagnostics, [
+      { tool: 'secrets', ruleId: 'github-pat', path: 'src/config.ts', line: 3,
+        message: 'Potential github-pat credential at src/config.ts:3: GitHub Personal Access Token' },
+      { tool: 'secrets', ruleId: 'generic-api-key',
+        message: 'Potential generic-api-key credential at docs/release notes.md:7: GitHub Personal Access Token' },
+      { tool: 'secrets', ruleId: 'private-key', message: 'Potential private-key credential: GitHub Personal Access Token' },
+      { tool: 'secrets', ruleId: 'unknown rule', message: 'Potential unknown rule credential' },
+    ]);
+    assert.match(result.message, /^Secret scanning found 4 potential credentials\n/);
+    assert.doesNotMatch(`${result.message}${JSON.stringify(result.blocker)}`, /ghp_|token =/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('audit and secret entry points report the lockfile that npm read or the scanned file', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-security-entry-'));
+  const output = join(directory, 'github-output.txt');
+  // The scanners run from the workspace, so the source is a relative directory, as gitleaks reports it.
+  const execute = (command: string, input: unknown) => {
+    writeFileSync(output, '');
+    writeFileSync(join(directory, 'report.json'), JSON.stringify(input));
+    const result = spawnSync(process.execPath, [resolve('src/validate.ts'), command, 'report.json', 'source'], {
+      cwd: directory, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output },
+    });
+    return { status: result.status, outputs: Object.fromEntries(readFileSync(output, 'utf8').split('\n').filter(Boolean)
+      .map(line => [line.slice(0, line.indexOf('=')), JSON.parse(line.slice(line.indexOf('=') + 1))])) };
+  };
+  try {
+    mkdirSync(join(directory, 'source'));
+    const vulnerable = { metadata: { vulnerabilities: { high: 0, critical: 1 } } };
+    const locked = execute('audit', vulnerable);
+    assert.notEqual(locked.status, 0);
+    assert.match(locked.outputs.diagnostics, /^Dependency audit found 1 package with high or critical vulnerabilities in package-lock\.json\n/);
+    assert.deepEqual(locked.outputs.blocker.paths, ['package-lock.json']);
+    writeFileSync(join(directory, 'source/npm-shrinkwrap.json'), '{}');
+    assert.deepEqual(execute('audit', vulnerable).outputs.blocker.paths, ['npm-shrinkwrap.json']);
+    const unavailable = execute('audit', { error: { code: 'EAI_AGAIN', summary: 'request to the registry failed' } });
+    assert.notEqual(unavailable.status, 0);
+    assert.deepEqual(unavailable.outputs, { diagnostics: 'Dependency audit could not run: EAI_AGAIN: request to the registry failed' });
+    const leaked = execute('secrets', [{ RuleID: 'github-pat', File: 'source/src/config.ts', StartLine: 2, Secret: 'REDACTED' }]);
+    assert.notEqual(leaked.status, 0);
+    assert.equal(leaked.outputs.blocker.category, 'capability_gap');
+    assert.deepEqual(leaked.outputs.blocker.diagnostics[0], { tool: 'secrets', ruleId: 'github-pat', path: 'src/config.ts', line: 2,
+      message: 'Potential github-pat credential at src/config.ts:2' });
+    for (const [command, input] of [['audit', { metadata: { vulnerabilities: { high: 0, critical: 0 } } }], ['secrets', []]] as const) {
+      const passed = execute(command, input);
+      assert.equal(passed.status, 0);
+      assert.deepEqual(passed.outputs, {});
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('the test runner executes real tests and measures their coverage', () => {

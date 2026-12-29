@@ -181,6 +181,11 @@ jobs:
     if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'scan'"
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Neither scanner runs source code. The first failed scanner step reports here; the result job accepts only an
+    # audit blocker that names the lockfile or a credential blocker that waits for a maintainer.
+    outputs:
+      diagnostics: ${{ steps.audit.outputs.diagnostics || steps.secrets.outputs.diagnostics }}
+      blocker: ${{ steps.audit.outputs.blocker || steps.secrets.outputs.blocker }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -213,9 +218,10 @@ jobs:
       - name: Verify approved dependency bytes or stage preflight artifacts
         run: node control/src/worker.ts dependencies
       - name: Check dependencies against the advisory database
+        id: audit
         run: |
           npm --prefix source audit --ignore-scripts --package-lock-only --audit-level=high --json > "$RUNNER_TEMP/audit.json" || true
-          node control/src/validate.ts audit "$RUNNER_TEMP/audit.json"
+          node control/src/validate.ts audit "$RUNNER_TEMP/audit.json" source
       - name: Install checksum-pinned secret scanner
         run: |
           curl --fail --silent --show-error --location --retry 3 \
@@ -224,11 +230,15 @@ jobs:
           printf '%s  %s\n' '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb' "$RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
       - name: Detect secrets without source-controlled suppressions
+        id: secrets
         run: |
+          status=0
           "$RUNNER_TEMP/gitleaks" dir source --no-banner --redact \
             --config control/.github/sdlc/gitleaks.toml --gitleaks-ignore-path /dev/null \
-            --ignore-gitleaks-allow --report-format json --report-path "$RUNNER_TEMP/secrets.json"
-          node control/src/validate.ts secrets "$RUNNER_TEMP/secrets.json"
+            --ignore-gitleaks-allow --report-format json --report-path "$RUNNER_TEMP/secrets.json" || status=$?
+          # The validator classifies the redacted findings first; any scanner failure still fails the step.
+          node control/src/validate.ts secrets "$RUNNER_TEMP/secrets.json" source
+          exit "$status"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:

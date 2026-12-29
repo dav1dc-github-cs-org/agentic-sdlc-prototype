@@ -126,7 +126,7 @@ export const blockerSchema = z.object({
   paths: z.array(text.max(240)).max(30),
   constraint: text.max(2000),
   diagnostics: z.array(z.object({
-    tool: z.enum(['codeql', 'tests', 'platform', 'policy']),
+    tool: z.enum(['codeql', 'tests', 'audit', 'secrets', 'platform', 'policy']),
     message: text.max(2000),
     ruleId: text.max(160).optional(),
     path: text.max(240).optional(),

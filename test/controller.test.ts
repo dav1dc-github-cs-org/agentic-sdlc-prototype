@@ -1178,6 +1178,90 @@ test('a proven validate failure gets bounded coding repairs that see its file an
   assert.equal(platform.published, 0);
 });
 
+test('a failed audit asks for lockfile maintenance and a secret finding waits for a maintainer, never a rerun', async () => {
+  const advisory = 'critical GHSA-ghv9-86vm-4v8m in cross-spawn >=7.0.0 <7.1.0 at node_modules/cross-spawn: Command injection';
+  const audit = { category: 'candidate_defect' as const, scope: 'repository' as const, paths: ['package-lock.json'],
+    constraint: 'The dependency audit must find no high or critical vulnerabilities', remedies: ['Update the vulnerable packages'],
+    diagnostics: [{ tool: 'audit' as const, ruleId: 'GHSA-ghv9-86vm-4v8m', path: 'package-lock.json', message: advisory }] };
+  const credential = 'Potential github-pat credential at src/config.ts:3';
+  const secret = { category: 'capability_gap' as const, scope: 'repository' as const, paths: ['src/config.ts'],
+    constraint: 'Secret scanning must find no credentials in the scanned source', remedies: ['Revoke or rotate each exposed credential'],
+    diagnostics: [{ tool: 'secrets' as const, ruleId: 'github-pat', path: 'src/config.ts', line: 3, message: credential }] };
+  const preflight = async () => {
+    const platform = new FakePlatform();
+    const controller = new Controller(platform, { ...policy, preflight: true });
+    await controller.tick(123, intake(platform));
+    return { platform, controller };
+  };
+  const scan = async () => {
+    const started = await coding();
+    started.platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'First' }] }); await started.controller.tick(123);
+    started.platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'Both tasks' }] }); await started.controller.tick(123);
+    assert.equal(started.platform.stored!.state.job!.stage, 'scan');
+    return started;
+  };
+  // The pilot's baseline audit failure, then the same finding in a candidate scan: the lockfile is protected in both.
+  for (const start of [preflight, scan]) {
+    for (const [blocker, text] of [[audit, advisory], [secret, credential]] as const) {
+      const { platform, controller } = await start();
+      platform.finish({ outcome: 'changes_requested', blocker,
+        summary: `Required checks failed or did not run: security.\n\nSecurity scan diagnostics (untrusted scanner data):\n${text}` }, 'failure');
+      await controller.tick(123);
+      const state = platform.stored!.state;
+      const recovery = state.recoveries!.at(-1)!;
+      assert.deepEqual([recovery.status, recovery.attempts, state.repairs], ['waiting_maintainer', 0, 0]);
+      const comment = platform.outputs.get(`recovery:${recovery.id}`)!;
+      assert.ok(comment.includes(text));
+      if (blocker === audit) {
+        assert.deepEqual([recovery.blocker.category, recovery.action, state.phase], ['baseline_defect', 'maintain', 'maintaining']);
+        assert.equal(state.job!.stage, 'maintain');
+        assert.ok(state.job!.feedback.includes('GHSA-ghv9-86vm-4v8m'));
+        assert.match(comment, /Category: \*\*baseline_defect\*\*\. Action: \*\*maintain\*\*\. Status: \*\*waiting_maintainer\*\*/);
+      } else {
+        assert.deepEqual([recovery.blocker.category, recovery.action, state.phase], ['capability_gap', 'prerequisite', 'blocked']);
+        assert.equal(state.job, undefined);
+        assert.equal(state.maintenanceRecovery, undefined);
+        platform.reply('/sdlc retry', 'maintainer');
+        await controller.tick(123);
+        assert.equal(platform.stored!.state.job, undefined);
+        assert.equal(platform.stored!.state.phase, 'blocked');
+      }
+    }
+  }
+});
+
+test('a secret finding in staged dependency files tries the next alternative and never becomes a vendor repair', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, { ...policy, preflight: true });
+  await controller.tick(123, intake(platform));
+  platform.finish();
+  await controller.tick(123);
+  const vendorPath = 'apps/vendor/lib.js';
+  const variant = (version: string) => ({ version, files: [
+    { path: vendorPath, archivePath: 'package/lib.js', role: 'runtime' as const, sha256: fileDigest(version) },
+    { path: 'apps/vendor/LICENSE', archivePath: 'package/LICENSE', role: 'license' as const, sha256: fileDigest('license') },
+  ] });
+  // The patch permission names the file, but it covers only CodeQL findings.
+  platform.finish({ plan: 'Use the pinned dependency', planPolicy: { allowTaskSplits: false, vendorSecurityPatches: [vendorPath],
+    dependencies: [{ id: 'library', package: 'library', license: 'MIT', variants: [variant('1.0.0'), variant('1.0.1')] }] } });
+  await controller.tick(123);
+  const secret = { outcome: 'changes_requested' as const, blocker: { category: 'capability_gap' as const, scope: 'repository' as const,
+    paths: [vendorPath], constraint: 'Secret scanning must find no credentials in the scanned source', remedies: ['Revoke or rotate'],
+    diagnostics: [{ tool: 'secrets' as const, ruleId: 'generic-api-key', path: vendorPath, line: 3,
+      message: `Potential generic-api-key credential at ${vendorPath}:3` }] } };
+  platform.finish(secret, 'failure');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.dependencyChoices!.library, 1);
+  assert.equal(platform.stored!.state.job!.purpose, 'dependency_preflight');
+  platform.finish(secret, 'failure');
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  const recovery = state.recoveries!.at(-1)!;
+  assert.deepEqual([recovery.blocker.category, recovery.action, recovery.status, state.phase],
+    ['approval_conflict', 'amend', 'waiting_approval', 'blocked']);
+  assert.deepEqual([state.vendorRepair, state.job, state.repairs], [undefined, undefined, 0]);
+});
+
 test('late review findings invalidate evidence and force every gate after a no-change repair', async () => {
   const { platform, controller } = await coding();
   platform.finish({ changes: [{ path: 'feature.txt', content: 'First' }] });

@@ -45,6 +45,7 @@ flowchart TD
   review -->|Findings| recovery
   coding -->|Incomplete work or conflict| recovery
   preflight -->|Baseline defect| maintenance[Prepare a maintainer repair proposal]
+  preflight -->|"Secret finding or other prerequisite"| blocked
   recovery -->|"Permitted coding repair"| coding
   recovery -->|"Permitted retry or continuation"| continuation[Resume the registered stage]
   recovery -->|"Eligible approval conflict with an approved plan"| amendment[Propose scoped amendment]
@@ -178,7 +179,8 @@ is unavailable. It remains a maintainer prerequisite even if the report names
 protected files; it is never converted into a trusted-baseline repair. After a
 maintainer supplies the prerequisite, use `/sdlc amend ...` or `/sdlc revise ...`
 as appropriate. This avoids asking an agent to repair the controller or its
-trusted harness.
+trusted harness. A secret-scan finding is also a `capability_gap`, unless it
+is only in staged dependency files. No agent receives it as a repair.
 
 Workers use the same path checker as publication. Their context names the actual
 immutable baseline tests, and `node control/src/worker.ts check <path>...` checks
@@ -382,9 +384,13 @@ Failed CodeQL gates include bounded rule, file, line, and severity diagnostics
 in repair feedback when available, alongside the workflow evidence link. These
 diagnostics are untrusted context, not permission to suppress a finding or pass
 a failed check. See [Blocked Scan Repairs](docs/operations.md#blocked-scan-repairs)
-before retrying a blocked lifecycle. A failed `validate` gate reports the
-candidate's type errors, failing tests, or uncovered files, lines, and
-percentages in the same way, as a coding repair request. A baseline failure,
+before retrying a blocked lifecycle. A failed dependency audit names the
+lockfile and each high or critical advisory. The policy protects lockfiles, so
+the controller asks for baseline maintenance and does not rerun the audit. A
+secret finding names the rule, file, and line, never the secret, and waits for a
+maintainer. A failed `validate` gate reports the candidate's type errors,
+failing tests, or uncovered files, lines, and percentages in the same way, as a
+coding repair request. A baseline failure,
 timeout, or unexplained failure is not classified and reruns the same input only
 once. See [Blocked Validation Repairs](docs/operations.md#blocked-validation-repairs).
 Agent-authored plan and evidence text has GitHub closing keywords neutralized

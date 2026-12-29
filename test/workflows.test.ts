@@ -132,6 +132,15 @@ test('checks cannot pass by silently skipping a required stage', () => {
   const suite = workflow.jobs.tests.steps.find((step: { id?: string }) => step.id === 'suite');
   assert.equal(suite.run, 'node control/src/validate.ts tests source baseline');
   assert.equal(suite['continue-on-error'], undefined);
+  assert.deepEqual(workflow.jobs.security.outputs, {
+    diagnostics: '${{ steps.audit.outputs.diagnostics || steps.secrets.outputs.diagnostics }}',
+    blocker: '${{ steps.audit.outputs.blocker || steps.secrets.outputs.blocker }}' });
+  const [audit, secrets] = ['audit', 'secrets'].map(id => workflow.jobs.security.steps.find((step: { id?: string }) => step.id === id));
+  assert.match(audit.run, /validate\.ts audit "\$RUNNER_TEMP\/audit\.json" source$/m);
+  // The validator classifies findings before the scanner's own exit status fails the step.
+  assert.match(secrets.run, /--report-path "\$RUNNER_TEMP\/secrets\.json" \|\| status=\$\?\n[\s\S]*validate\.ts secrets "\$RUNNER_TEMP\/secrets\.json" source\nexit "\$status"\n$/);
+  assert.match(secrets.run, /--redact/);
+  for (const step of [audit, secrets]) assert.equal(step['continue-on-error'], undefined);
   const result = workflow.jobs.result.steps.find((step: { env?: Record<string, string> }) => step.env?.SDLC_CHECK_RESULTS);
   assert.equal(result.env.SDLC_CHECK_RESULTS, '${{ toJSON(needs) }}');
 });

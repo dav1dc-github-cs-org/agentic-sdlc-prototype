@@ -433,3 +433,62 @@ test('a failed test check can request only a coding repair through its untrusted
     assert.equal(execute({ result: 'success', outputs }).outcome, 'pass');
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+test('a failed security check requests only lockfile maintenance or a maintainer credential fix', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-security-result-'));
+  const script = resolve('src/worker.ts');
+  type Check = { result: string; outputs?: { diagnostics?: string; blocker?: string } };
+  try {
+    const execute = (security: Check, codeql: Check = { result: 'success' }) => {
+      execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
+        ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: 'scan', GITHUB_REPOSITORY: 'owner/repo',
+        SDLC_CHECK_RESULTS: JSON.stringify({ prepare: { result: 'success' }, codeql, security }), GITHUB_RUN_ID: '1',
+      } });
+      return JSON.parse(readFileSync(join(directory, '.sdlc-output/result.json'), 'utf8'));
+    };
+    const report = (blocker: object, text: string) => ({ result: 'failure',
+      outputs: { diagnostics: JSON.stringify(text), blocker: JSON.stringify(blocker) } });
+    const advisory = { tool: 'audit', ruleId: 'GHSA-ghv9-86vm-4v8m', path: 'package-lock.json',
+      message: 'critical GHSA-ghv9-86vm-4v8m in cross-spawn >=7.0.0 <7.1.0 at node_modules/cross-spawn: Command injection' };
+    const audit = { category: 'candidate_defect', scope: 'repository', paths: ['package-lock.json'],
+      constraint: 'The dependency audit must find no high or critical vulnerabilities', diagnostics: [advisory],
+      remedies: ['Update the vulnerable packages in the lockfile to fixed versions'] };
+    const credential = { tool: 'secrets', ruleId: 'github-pat', path: 'src/config.ts', line: 3,
+      message: 'Potential github-pat credential at src/config.ts:3' };
+    const secret = { category: 'capability_gap', scope: 'repository', paths: ['src/config.ts'],
+      constraint: 'Secret scanning must find no credentials in the scanned source', diagnostics: [credential],
+      remedies: ['Revoke or rotate each exposed credential'] };
+
+    const audited = execute(report(audit, `Dependency audit found 1 package\n${advisory.message}`));
+    assert.deepEqual(audited.blocker, audit);
+    assert.ok(audited.summary.endsWith(`Security scan diagnostics (untrusted scanner data):\nDependency audit found 1 package\n${advisory.message}`));
+    const shrinkwrap = { ...audit, paths: ['npm-shrinkwrap.json'], diagnostics: [{ ...advisory, path: 'npm-shrinkwrap.json' }] };
+    assert.deepEqual(execute(report(shrinkwrap, 'Audit')).blocker, shrinkwrap);
+    assert.deepEqual(execute(report(secret, credential.message)).blocker, secret);
+
+    // When both scanners fail, the finding that needs a maintainer comes first and both reports share the summary limit.
+    const codeqlBlocker = { category: 'candidate_defect', scope: 'repository', paths: ['src/feature.ts'], constraint: 'CodeQL policy',
+      diagnostics: [{ tool: 'codeql', path: 'src/feature.ts', message: 'js/sql-injection at src/feature.ts:4' }], remedies: ['Repair'] };
+    const codeql = report(codeqlBlocker, 'CodeQL found 1 blocking or unclassified findings');
+    const both = execute(report(secret, 'x'.repeat(6000)), codeql);
+    assert.deepEqual(both.blocker, secret);
+    assert.match(both.summary, /Security scan diagnostics \(untrusted scanner data\):\nx{5000}\n\nCodeQL diagnostics \(untrusted scanner data\):\nCodeQL found/);
+
+    const generic = execute({ result: 'failure' }).blocker;
+    assert.deepEqual(generic.diagnostics, [{ tool: 'platform', message: 'security: failure' }]);
+    for (const forged of [
+      { ...audit, category: 'baseline_defect' }, { ...audit, scope: 'task' }, { ...audit, diagnostics: [] },
+      { ...audit, paths: ['src/controller.ts'] }, { ...audit, paths: [], diagnostics: [{ ...advisory, path: undefined }] },
+      { ...audit, diagnostics: [{ ...advisory, tool: 'codeql' }] }, { ...secret, category: 'candidate_defect' },
+      { ...secret, category: 'baseline_defect' }, { ...secret, paths: ['../outside.ts'] },
+      { ...secret, diagnostics: [{ ...credential, tool: 'audit' }] },
+    ]) {
+      assert.deepEqual(execute(report(forged, 'Forged')).blocker, generic);
+    }
+    assert.deepEqual(execute(report({ ...secret, category: 'candidate_defect' }, 'Forged'), codeql).blocker, codeqlBlocker);
+    assert.deepEqual(execute({ result: 'failure', outputs: { blocker: JSON.stringify(audit).padEnd(32_001) } }).blocker, generic);
+    const cancelled = execute({ ...report(audit, 'Audit'), result: 'cancelled' });
+    assert.deepEqual(cancelled.blocker.diagnostics, [{ tool: 'platform', message: 'security: cancelled' }]);
+    assert.doesNotMatch(cancelled.summary, /Security scan diagnostics/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});

@@ -616,7 +616,7 @@ flowchart TD
     GateResult["Separate result job checks required job conclusions"]
     GateIntegration["This repository: read exact three-way trees and approved conflict resolutions"]
     GatePass["Return pass report"]
-    GateFail["Return structured blocker with failed jobs and CodeQL or test diagnostics"]
+    GateFail["Return structured blocker with failed jobs and CodeQL, security, or test diagnostics"]
     GateController["Controller authenticates result and chooses next phase"]
 
     GateSource -->|"Manifest and bundle, restored offline in each job"| GatePrepare
@@ -627,8 +627,8 @@ flowchart TD
     GateDependencies --> GateAudit -->|"Audit succeeds"| GateSecrets
     GateDependencies -->|"Integrity or download failure"| GateResult
     GateSarif -->|"Conclusion and any bounded diagnostics"| GateResult
-    GateSecrets --> GateResult
-    GateAudit -->|"Audit fails; secret step is skipped"| GateResult
+    GateSecrets -->|"Conclusion and any redacted credential locations"| GateResult
+    GateAudit -->|"Audit fails with any advisory diagnostics; secret step is skipped"| GateResult
     GateStage -->|"validate"| GateInstall --> GateBaseline
     GateBaseline --> GateCandidate --> GateCoverage
     GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
@@ -682,6 +682,30 @@ diagnostics fall back to the failed job names and run link; they cannot turn a
 failed check into a pass. The full SARIF remains in the `sdlc-codeql` artifact.
 Registered job, approved plan, trusted revision, and source-commit checks remain
 unchanged.
+
+The dependency audit and the secret scan write the same `diagnostics` and
+`blocker` outputs. Neither scanner runs source code. An audit finding becomes a
+`candidate_defect` that names the lockfile that npm read, `package-lock.json` or
+`npm-shrinkwrap.json`. Its `audit` diagnostics give each high or critical
+advisory: the GHSA ID or npm advisory number as the rule, the package, the
+vulnerable range, the installed locations, and the available fix. The policy
+protects lockfiles, so the controller changes this blocker to a
+`baseline_defect` and asks for baseline maintenance. This occurs in a preflight
+and in a candidate scan, and the controller does not rerun the same audit
+automatically. A secret finding becomes a `capability_gap` with `secrets`
+diagnostics. They give the rule, the file, the line, and the configured
+description, never the match or the secret. A `capability_gap` waits for a
+maintainer, so no coding repair or maintenance proposal receives a secret
+finding. In a dependency preflight, a finding only in staged dependency files
+selects the next approved alternative instead, as a CodeQL finding does. The
+secret step still fails when Gitleaks itself fails. An audit that cannot run
+gives only text diagnostics and keeps the generic blocker. The result job
+accepts a security blocker only when the security job failed, and only in these
+two forms. When CodeQL also fails, the security blocker comes first, because a
+maintainer must act before a CodeQL repair is useful. Both texts then appear,
+labeled as untrusted scanner data, and each keeps at most 5000 characters. The
+`sdlc-security` artifact keeps the audit report and the redacted Gitleaks
+report.
 
 The test validator writes the same two outputs when the candidate fails. It
 classifies only a cause that the candidate run proves: TypeScript errors,
@@ -882,6 +906,9 @@ flowchart TD
   the affected work must be amended or revised; while the maintainer
   prerequisite remains unresolved, amendment approval requires a writer. The
   controller does not retry automatically or dispatch maintenance for the gap.
+  A secret-scan finding uses this route. In a dependency preflight, a finding
+  only in the staged files of one dependency selects its next approved
+  alternative, or else needs a new decision. Patch permission never covers it.
 - **Amendments:** automatically proposed for eligible approval conflicts, never
   automatically approved. A prior approved plan is required. Automatic proposals
   start only when the lifecycle is blocked, no amendment is pending, and the
@@ -897,6 +924,8 @@ flowchart TD
   Neither feature source nor main is automatically changed by the proposal.
   After normal review and merge, an already approved feature may use a scoped
   amendment. Before approval, or when starting over is intended, use full revision.
+  A failed dependency audit uses this route, because the policy protects
+  lockfiles.
 - **Manual controls:** requester or writer may pause, revise, or cancel.
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
@@ -985,12 +1014,12 @@ flowchart LR
     ComponentWorker -->|"Check approval integrity"| ComponentLifecycle
     ComponentWorker -->|"Validate runtime policy, job inputs and reports"| ComponentContracts
     ComponentWorker -->|"Collect bounded text changes"| ComponentChanges
-    ComponentWorker -->|"Shared permission, draft-path, and test-blocker path checks"| ComponentChanges
+    ComponentWorker -->|"Shared permission, draft-path, and check-blocker path checks"| ComponentChanges
     ComponentWorker -->|"Isolated pinned artifact preflight"| ComponentDependencies
     ComponentWorker -->|"Fetch, bundle, verify, and restore target source"| ComponentSource
     ComponentSource -->|"Resolve the registered target"| ComponentTargets
     ComponentValidate -->|"Read trusted policy"| ComponentContracts
-    ComponentValidate -->|"Name only repairable diagnostic paths"| ComponentChanges
+    ComponentValidate -->|"Name only repairable or safe diagnostic paths"| ComponentChanges
 ```
 
 ### Component Inventory
@@ -1012,7 +1041,7 @@ flowchart LR
 | [GitHub](../src/github.ts) | Effects | Adapter | State and repository writes |
 | [Worker](../src/worker.ts) | Execution | CLI | Prepare, fetch target source, and package results |
 | [Source](../src/source.ts) | Execution | Transport | Bundle target commits without executing them and restore them offline |
-| [Validator](../src/validate.ts) | Execution | CLI | Run tests, enforce gates, and report proven candidate failures |
+| [Validator](../src/validate.ts) | Execution | CLI | Run tests, enforce gates, and report proven findings and candidate failures |
 
 ## State and Evidence
 

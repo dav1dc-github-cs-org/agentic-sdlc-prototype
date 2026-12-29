@@ -1048,8 +1048,8 @@ attempt fingerprints before another job is dispatched.
 | `incomplete_work` | Continue the original registered stage, or execute an explicitly permitted acceptance-preserving coding split; a deterministic check stage reruns an identical input only once |
 | `approval_conflict` | Prepare an amendment only for an already approved plan when no ready work or pending amendment prevents it and the trusted head is current; otherwise wait for a decision |
 | `decision_required` | Use an exact unused option only when the approved plan contains a matching grant; otherwise use the human amendment path |
-| `capability_gap` | Wait for a maintainer prerequisite; do not treat protected paths or missing tools as baseline defects or dispatch maintenance |
-| `baseline_defect` | Prepare a separate maintainer patch for the exact diagnosed files |
+| `capability_gap` | Wait for a maintainer prerequisite; do not treat protected paths or missing tools as baseline defects or dispatch maintenance; a secret-scan finding uses this route unless it names only staged dependency files |
+| `baseline_defect` | Prepare a separate maintainer patch for the exact diagnosed files; a failed dependency audit uses this route because the policy protects lockfiles |
 | `unsafe_output` | Reject without applying changes or bypassing a gate |
 
 The scheduled reconciler runs every ten minutes, so backoff is an earliest
@@ -1169,6 +1169,9 @@ The manifest audit still audits the lockfile; it does not pretend to inventory
 vendored files. Up to three explicitly proposed dependency variants may be
 preflighted in order. Human approval binds the alternatives and their pins.
 If all fail and no patch permission was proposed, a new decision is required.
+A secret finding in staged bytes also selects the next alternative. Patch
+permission never covers it, so if all alternatives fail, a new decision is
+required.
 
 An explicit `vendorSecurityPatches` list can permit fixes only to named pinned
 non-license files with a registered CodeQL finding. Before approval, the controller
@@ -1274,17 +1277,36 @@ receipt never clears an earlier incomplete-history warning. Turning
   files are scanned too, so a newly added test can trigger a repair even when
   the preceding source-only scan passed. Fix the reported code without
   suppressing rules or lowering thresholds.
-3. If the repair worker failed without a result, inspect its `agent` and
+3. For a dependency audit, read the "Security scan diagnostics" section. It
+  names `package-lock.json` or `npm-shrinkwrap.json`, and gives each high or
+  critical advisory with its GHSA ID, package, range, installed locations, and
+  fix. The lockfile is a protected path, so the controller requests baseline
+  maintenance in a preflight and in a candidate scan, and does not rerun the
+  audit. Review the maintenance proposal and publish it with the exact
+  `/sdlc propose-maintenance` command, or fix the lockfile through an ordinary
+  reviewed PR. After the merge, continue with `/sdlc amend` or `/sdlc revise`.
+  Do not lower the audit level. If npm could not run the audit, the section
+  shows the npm error, and the check reruns once.
+4. For a secret finding, the section names the rule, the file, and the line,
+  never the secret. The `sdlc-security` artifact keeps the redacted Gitleaks
+  report. Revoke or rotate the credential first: removal from the source does
+  not make an exposed credential safe. Then remove it through a reviewed
+  change, and continue with `/sdlc revise`, or with `/sdlc amend` when an
+  approved plan exists. The controller never sends a secret finding to a coding
+  repair or a maintenance proposal. In a dependency preflight, a finding only
+  in staged dependency files selects the next approved alternative instead; see
+  [Dependency Preflight](#dependency-preflight).
+5. If the repair worker failed without a result, inspect its `agent` and
   `sdlc-cost` artifacts. Compare recorded inference usage and proxy failures
   with the per-run cap before changing authentication or billing. The compiler
   can report HTTP 403 as authentication failure without setting the
   pre-emption flag. Do not raise limits or repeatedly retry without a diagnosis.
-4. For a legacy or eligible infrastructure block, when the cause is resolved under the same approved scope and trusted revision,
+6. For a legacy or eligible infrastructure block, when the cause is resolved under the same approved scope and trusted revision,
   a writer can post a new standalone `/sdlc retry` comment. This resumes the
   stored phase with the same feedback, clears consecutive worker failures, and
   retains job and repair counters. Ordinary comments do not update job feedback,
   and GitHub's worker rerun button does not create an acceptable replacement.
-5. If the fix changes protected controller code or workflows, deploy it through
+7. If the fix changes protected controller code or workflows, deploy it through
   human review, then use a maintainer `/sdlc amend <specific findings and recovery scope>`
   and approve the exact amendment to retain source. Full `/sdlc revise` remains
   available when starting over is intended. Retry
