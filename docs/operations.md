@@ -1460,10 +1460,13 @@ every gate runs again.
   branches and the baseline and candidate percentages. Coverage gaps that the
   candidate added come first.
 2. A `coverage.ignore` diagnostic lists the lines that a candidate hint hides
-  and the baseline does not hide. These include a new hint, a moved hint, a
-  copy of hidden code, and new code in an existing `ignore start` range. Remove the new hints, then add
+  and the baseline does not hide. These include a new hint, a hint that moves
+  to hide other text, a copy of hidden code, and new code in an existing
+  `ignore start` range. Remove the new hints, then add
   tests that run the code or remove code that cannot run. Leave the baseline's
   hints and the lines that they hide unchanged; they can move with their code.
+  The check compares text, not location, so it accepts a hint that moves
+  together with a line of the same text into other code.
   A `coverage.source` diagnostic names a measured file that the candidate
   tests changed or deleted after this check, for example to add a hint or to
   remove an uncovered file. Change the tests so that they leave measured files

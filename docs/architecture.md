@@ -753,10 +753,13 @@ forms of `ignore next` with an optional count, `c8` and `v8` `ignore start` and
 parser with the pinned parser, so a c8 upgrade that changes the grammar fails
 the suite. A candidate line that a hint hides fails when the baseline does not
 hide a line with the same trimmed text. Thus existing hints can move with
-their code, but a new hint, a moved hint, or new code in an existing ignored
-range is a `candidate_defect`. Its `coverage.ignore` diagnostic names the file
-and lists every new hidden line. It sets `path` and `line` to the first one
-only when a coding repair may change that file. The validator reads the
+their code, but a new hint, a hint that moves to hide other text, or new code
+in an existing ignored range is a `candidate_defect`. The check compares text,
+not location, so a hint that moves together with a line of the same text into
+other code passes. A reviewer must check moved hints. Its `coverage.ignore`
+diagnostic names the file and lists every new hidden line. It sets `path` and
+`line` to the first one only when a coding repair may change that file. The
+validator reads the
 files before candidate code runs and keeps the SHA-256 digest of each one. The
 tests run in the same checkout, and c8 reads the files after the tests, so a
 test could add a hint or delete an uncovered file after the check. After the
