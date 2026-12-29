@@ -1,6 +1,6 @@
 import { isProtectedPath, isSafePath, isTestPath, validateChanges } from './changes.ts';
 import type { Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
-import { approvePlan, digest, type Approval } from './domain.ts';
+import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
 import { assertApproved, nextTask, type Job, type Lifecycle, type Task } from './lifecycle.ts';
 
 export function previousPlanVersion(state: Lifecycle): number {
@@ -118,23 +118,46 @@ export function assertIntegration(state: Lifecycle): void {
       state.approval!.commentId !== amendment.approval?.commentId) throw new Error('Integration lacks an exact approved amendment');
 }
 
+const shapeFields = ['title', 'description', 'acceptance', 'dependsOn', 'requirementIds'] as const;
+const listed = (ids: string[]) => ids.length > 10 ? `${ids.slice(0, 10).join(', ')} and ${ids.length - 10} more` : ids.join(', ');
+
+// Why the work of a completed task cannot count under the current plan, or undefined when it can. A task keeps its
+// work while each requirement that it names keeps its text; a task that names none needs the same requirement set.
+export function requirementChange(task: Task, previous: Plan | undefined, current: Plan | undefined): string | undefined {
+  const before = new Map((previous?.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  const after = new Map((current?.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  if (!before.size || !after.size) return 'no structured requirements to compare';
+  const ids = task.requirementIds?.length ? task.requirementIds : [...new Set([...before.keys(), ...after.keys()])].sort();
+  const changed = ids.filter(id => !before.has(id) || before.get(id) !== after.get(id));
+  return changed.length ? `requirements changed: ${listed(changed)}` : undefined;
+}
+
 export function retainCompletedTasks(state: Lifecycle, tasks: Task[]): Task[] {
   const amendment = state.amendment;
   if (!amendment || amendment.status !== 'integrated') return tasks;
-  const previousRequirements = amendment.previousPlan.policy?.requirements;
-  const sameRequirements = state.plan?.policy?.requirements?.length && previousRequirements?.length &&
-    digest(state.plan.policy.requirements) === digest(previousRequirements);
-  const taskShape = (task: Task) => ({ id: task.id, title: task.title, description: task.description,
-    acceptance: task.acceptance, dependsOn: task.dependsOn, requirementIds: task.requirementIds });
+  const completed = amendment.tasks.filter(item => item.completed);
+  const reasons = new Map(completed.map(previous => {
+    const task = tasks.find(item => item.id === previous.id);
+    if (!task) return [previous.id, ['no task with this ID']];
+    const fields = shapeFields.filter(field => digest(previous[field] ?? null) !== digest(task[field] ?? null));
+    const requirements = requirementChange(previous, amendment.previousPlan, state.plan);
+    return [previous.id, [...fields.length ? [`different ${fields.join(', ')}`] : [], ...requirements ? [requirements] : []]];
+  }));
   const retained = tasks.map(task => {
-    const previous = sameRequirements && amendment.tasks.find(item => item.completed && digest(taskShape(item)) === digest(taskShape(task)));
-    return previous ? { ...task, completed: true, ...(previous.issueNumber ? { issueNumber: previous.issueNumber } : {}) } : task;
+    const previous = completed.find(item => item.id === task.id);
+    return previous && !reasons.get(task.id)!.length
+      ? { ...task, completed: true, ...(previous.issueNumber ? { issueNumber: previous.issueNumber } : {}) } : task;
   });
   for (let iteration = 0; iteration < retained.length; iteration += 1) for (const task of retained) {
-    if (task.completed && task.dependsOn.some(id => !retained.some(dependency => dependency.id === id && dependency.completed))) {
+    const dependency = task.completed ? task.dependsOn.find(id => !retained.some(item => item.id === id && item.completed)) : undefined;
+    if (dependency) {
       task.completed = false;
+      reasons.get(task.id)!.push(`dependency ${dependency} is not complete`);
     }
   }
+  state.retention = completed.length ? { version: state.plan!.version, kept: retained.filter(task => task.completed).map(task => task.id),
+    dropped: completed.flatMap(previous => reasons.get(previous.id)!.length ? [{ id: previous.id, reasons: reasons.get(previous.id)! }] : []) }
+    : undefined;
   state.retiredTasks.push(...amendment.tasks.flatMap(task => task.issueNumber &&
     !retained.some(item => item.issueNumber === task.issueNumber) ? [task.issueNumber] : []));
   state.amendment = undefined;

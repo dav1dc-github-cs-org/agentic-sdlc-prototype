@@ -241,6 +241,7 @@ export class Controller {
           state.job = undefined;
           if (state.amendment) state.planVersion = Math.max(previousPlanVersion(state), state.amendment.version);
           state.amendment = undefined;
+          state.retention = undefined;
           state.preflight = undefined;
           state.vendorRepair = undefined;
           state.maintenanceRecovery = undefined;
@@ -881,6 +882,7 @@ export class Controller {
       `## Agentic SDLC\n\nState: **${state.phase}**\n\n` +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
       `Jobs: ${state.sequence}/${this.policy.maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +
+      (state.retention && state.retention.version === state.plan?.version ? `${this.retention(state.retention)}\n\n` : '') +
       `${this.spend(state)}\n\n` +
       (state.job ? `Active job: \`${state.job.id}\` (${state.job.stage}).\n\n` : '') +
       (state.preflight ? `Preflight: ${state.preflight.kind}, source \`${state.preflight.sourceSha}\`. Not final candidate evidence.\n\n` : '') +
@@ -907,6 +909,13 @@ export class Controller {
     if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
     commands.push('`/sdlc revise <feedback>`', '`/sdlc cancel`');
     return `Controls: ${commands.join(', ')}.`;
+  }
+
+  private retention(retention: NonNullable<Lifecycle['retention']>): string {
+    const total = retention.kept.length + retention.dropped.length;
+    return `Amendment v${retention.version} kept ${retention.kept.length} of ${total} completed tasks` +
+      (retention.kept.length ? `: ${retention.kept.map(id => `\`${id}\``).join(', ')}.` : '.') +
+      (retention.dropped.length ? ` Not kept: ${retention.dropped.map(item => `\`${item.id}\` (${item.reasons.join('; ')})`).join(', ')}.` : '');
   }
 
   private request(issue: Issue): string { return this.requestText(issue.title, issue.body); }

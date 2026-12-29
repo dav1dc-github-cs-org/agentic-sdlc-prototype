@@ -54,6 +54,11 @@ test('state and worker contracts reject unexpected authority fields', () => {
   const measured = { ...state, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha, controlSha: state.controlSha } };
   assert.deepEqual(lifecycleSchema.parse(measured), measured);
   assert.throws(() => lifecycleSchema.parse({ ...measured, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha } }));
+  const retention = { version: 2, kept: ['first'], dropped: [{ id: 'second', reasons: ['different title'] }] };
+  assert.deepEqual(lifecycleSchema.parse({ ...state, retention }), { ...state, retention });
+  for (const invalid of [{ ...retention, dropped: [{ id: 'second', reasons: [] }] }, { ...retention, kept: ['First'] },
+    { ...retention, version: 0 }, { ...retention, dropped: [{ id: 'second', reasons: ['x'.repeat(301)] }] },
+    { ...retention, approved: true }]) assert.throws(() => lifecycleSchema.parse({ ...state, retention: invalid }));
 });
 
 test('structured recovery blockers preserve diagnostics without granting authority', () => {
@@ -169,6 +174,7 @@ test('migration rejects malformed costs, unknown versions, and unexpected author
     { ...state, spend: { ...state.spend, runnerMs: -1 } },
     { ...legacy, quiescent: true },
     { ...legacy, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha, controlSha: state.controlSha } },
+    { ...legacy, retention: { version: 1, kept: [], dropped: [] } },
     { ...state, quiescent: false },
   ]) assert.throws(() => migrateLifecycle(input));
   assert.throws(() => lifecycleSchema.parse(legacy));

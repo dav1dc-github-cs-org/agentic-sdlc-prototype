@@ -292,6 +292,16 @@ for deletion). Propose only actual unprotected application-file conflicts, not
 baseline tests or unrelated edits. A maintainer must approve these replacements;
 the integration worker rejects stale blob identities. Keep the entire structured
 plan policy under 16000 serialized characters, including resolutions.
+For decomposition after an integrated amendment, `state.amendment.status` is
+`integrated` and `state.amendment.tasks` holds the earlier tasks. Copy each of
+them that has `completed: true` with its `id`, `title`, `description`,
+`acceptance`, `dependsOn`, and `requirementIds` byte-for-byte, unless the
+approved amendment changes the scope of that task. The controller keeps the
+work of a completed task only for an exact copy whose dependencies stay
+complete and whose requirements keep their text; it runs every other task
+again. Add new tasks for new work, and give a new requirement to a completed
+task only when that task must run again. In `summary`, name each completed task
+that you did not copy, with the reason.
 For `job.purpose: dependency_repair`, repair only the declared dependency files
 already staged by the trusted worker. No application work or manifest changes
 are permitted until the controller's follow-up preflight passes.
@@ -358,7 +368,9 @@ For successful research, also include `plan`, a Markdown string under 24000
 characters. For successful decomposition, include `tasks`, an array with at
 most the policy's task limit. Each task has `id` (lowercase letters, digits and
 hyphens), `title`, `description`, `acceptance` (nonempty string array), and
-`dependsOn` (task ID array). Do not include approval, credentials, or authority
+`dependsOn` (task ID array). When the approved plan has `policy.requirements`,
+each applicable task also has `requirementIds`, and the tasks together name
+every approved requirement ID exactly. Do not include approval, credentials, or authority
 fields. Do not report success if you could not complete the assigned work.
 
 For a non-passing result, include `blocker` with `category` (`transient`,

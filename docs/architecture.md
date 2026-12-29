@@ -971,6 +971,11 @@ flowchart TD
   Three-way integration preserves disjoint work; actual overlapping application
   files need exact maintainer-approved blob-bound resolutions. Protected files
   and baseline tests are outside the resolution path. All final gates rerun.
+  Decomposition after integration copies each completed task. The controller
+  keeps a completed task only for an exact copy whose own requirements keep
+  their text and whose dependencies stay complete. A task that names no
+  requirement needs the whole requirement set unchanged. The issue status lists
+  the kept tasks and why each other completed task runs again.
 - **Baseline maintenance:** a proposal-only role prepares exact diagnosed file
   replacements. The controller persists a writer's explicit patch-hash command
   before creating a separate draft PR. A lost response is retried idempotently.
@@ -1110,6 +1115,7 @@ flowchart LR
 | Job | One registered attempt to execute a stage against a commit |
 | Recovery | Verified blocker, stage/task/step fingerprint, bounded attempts, optional unaccepted draft or maintainer proposal |
 | Amendment | Retained source and tasks, nominated baseline, exact proposed permissions, required human decision |
+| Retention | Completed tasks that the decomposition after an integrated amendment kept, and the reasons for each other one; display only |
 | Dependency patch | Original and patched hashes bound to the current approved plan and accepted publication |
 | Pending cost | Original job identity, fixed expiry, and optional observed measurements; not execution authority |
 | Usage history | Settled job/persona attribution, observed model/token metadata, and any recorded accepted-result commit; not gate evidence |
@@ -1169,6 +1175,12 @@ baseline preflight that measured them, with the measured `baseSha` and the
 trusted `controlSha`. Version-1 records cannot carry it. Records without it load
 unchanged, and agents then get no baseline numbers. Older strict readers reject
 it, so the controller, the worker, and the checks workflow deploy together.
+
+Optional `retention` records the completed tasks that the last decomposition
+after an integrated amendment kept, and why it kept no other one. The status
+shows it only for the plan version that it was made for, and `/sdlc revise`
+removes it. It grants nothing: task completion stays in `tasks`. Version-1
+records cannot carry it, and older strict readers reject it.
 
 The storage adapter returns a transient `needsMigration` flag alongside the
 original file SHA. Only the controller saves the upgrade, before any command,

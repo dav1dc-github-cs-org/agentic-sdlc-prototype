@@ -601,6 +601,17 @@ test('agents learn the trusted coverage gate and may not hide lines from it', ()
   assert.match(instructions, /reports `changes_requested` with a `candidate_defect` blocker that names the file and the line/);
 });
 
+test('decomposition after an amendment copies completed tasks so the controller can keep their work', () => {
+  const instructions = readFileSync('.github/workflows/sdlc-agent.md', 'utf8').replace(/\s+/g, ' ');
+  assert.match(instructions, /For decomposition after an integrated amendment, `state\.amendment\.status` is `integrated`/);
+  assert.match(instructions, /Copy each of them that has `completed: true` with its `id`, `title`, `description`, `acceptance`, `dependsOn`, and `requirementIds` byte-for-byte/);
+  assert.match(instructions, /only for an exact copy whose dependencies stay complete and whose requirements keep their text/);
+  assert.match(instructions, /In `summary`, name each completed task that you did not copy, with the reason/);
+  assert.match(instructions, /each applicable task also has `requirementIds`, and the tasks together name every approved requirement ID exactly/);
+  const profile = readFileSync('.github/agents/decompose.agent.md', 'utf8').replace(/\s+/g, ' ');
+  assert.match(profile, /copy each completed task of `state\.amendment\.tasks` with its ID, title, description, acceptance criteria, dependencies, and requirement IDs unchanged/);
+});
+
 test('research requires a product-fit architecture decision and blocks unsupported execution', () => {
   const source = readFileSync('.github/agents/research.agent.md', 'utf8');
   const profile = parse(source.split('---')[1]!);

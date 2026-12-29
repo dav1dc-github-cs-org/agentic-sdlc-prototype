@@ -344,6 +344,8 @@ export const lifecycleSchema = z.object({
     patchedSha256: hashSchema, planHash: hashSchema, jobId: jobSchema.shape.id, inputSha: shaSchema, outputSha: shaSchema }).strict()).max(30).optional(),
   amendment: amendmentSchema.optional(),
   amendmentHistory: z.array(amendmentDecisionSchema).max(40).optional(),
+  retention: z.object({ version: numberSchema, kept: z.array(taskIdSchema).max(12),
+    dropped: z.array(z.object({ id: taskIdSchema, reasons: z.array(text.max(300)).min(1).max(4) }).strict()).max(12) }).strict().optional(),
   decisionHistory: z.array(delegatedDecisionRecordSchema).max(100).refine(items =>
     new Set(items.map(item => `${item.job.planHash}:${item.grantId}`)).size === items.length,
   'Duplicate delegated decision for plan grant').optional(),
@@ -364,7 +366,7 @@ const storedLifecycleSchema = z.discriminatedUnion('schemaVersion', [
   lifecycleSchema.extend({ schemaVersion: z.literal(1), target: z.never().optional(), spend: spendSchema.optional(), pendingCosts: z.never().optional(),
     usageHistory: z.never().optional(), recoveries: z.never().optional(), retryAt: z.never().optional(),
     dependencyChoices: z.never().optional(), dependencyPatches: z.never().optional(),
-    amendment: z.never().optional(), amendmentHistory: z.never().optional(), decisionHistory: z.never().optional(),
+    amendment: z.never().optional(), amendmentHistory: z.never().optional(), retention: z.never().optional(), decisionHistory: z.never().optional(),
     preflight: z.never().optional(), baselineCoverage: z.never().optional(), vendorRepair: z.never().optional(),
     maintenanceRecovery: z.never().optional(), planVersion: z.never().optional(), quiescent: z.never().optional() }),
 ]);

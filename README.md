@@ -70,8 +70,10 @@ The original issue remains the epic. Task issues stay open until the final PR
 merges; the controller's issue status comment records implementation progress.
 A full revision starts over from the current default branch. A scoped amendment
 instead retains implemented source, integrates an explicitly approved baseline,
-and retains task completion only when structured requirements and task definitions
-are unchanged. Both paths invalidate old gate evidence and retain cost history.
+and retains the completion of each task that decomposition copies unchanged and
+whose own requirements keep their text. The issue status lists the kept tasks
+and why each other completed task runs again. Both paths invalidate old gate
+evidence and retain cost history.
 
 ## Start Here
 

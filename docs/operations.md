@@ -992,6 +992,13 @@ passes; the numbers are never backfilled. Older strict readers reject the
 field, so drain older runs, deploy the controller, worker, and checks workflow
 together, and retain the field in any rollback.
 
+Amendment retention adds optional `retention` to version 2: the completed task
+IDs that the last decomposition after an integrated amendment kept, and the
+reasons for each other one. Records without it load unchanged; it is not
+backfilled for earlier amendments. It is display only and grants no completion.
+Older strict readers reject it, so drain older runs before deployment and
+retain the field in any rollback.
+
 For an existing installation:
 
 1. Set `SDLC_ENABLED=false`. Wait for running controller and worker jobs to
@@ -1184,13 +1191,28 @@ paths, symlinks and unrelated edits are rejected. The entire plan-policy payload
 is bounded to 16 KB, so larger conflicts require separate maintainer work.
 
 After integration, decomposition revalidates the task graph and requirement-ID
-coverage. Completed tasks survive only when the structured requirements and
-their task definitions match exactly and their dependencies remain completed.
+coverage. The decomposition agent copies each completed task of the earlier
+breakdown with its ID, title, description, acceptance criteria, dependencies,
+and requirement IDs unchanged, unless the amendment changes the scope of that
+task, and adds new tasks for new work. The controller keeps a completed task
+only for such an exact copy whose own requirements keep their text in the
+approved amendment and whose dependencies stay complete. A new requirement thus
+keeps the unchanged completed tasks when it goes to a new task, and a changed
+requirement runs again each task that names it. A task that names no
+requirement keeps its work only when the whole requirement set is unchanged.
 Legacy plans without structured requirements retain code but revalidate task
-completion through new jobs. If every task is retained complete, decomposition
-proceeds directly to scanning without another coding job. Every required final
-gate runs on the new commit;
+completion through new jobs. The issue status then shows
+"Amendment vN kept K of M completed tasks", followed by each completed task that
+runs again and why: the fields that differ, the changed requirements, a missing
+task ID, or a dependency that is not complete. If every task is retained
+complete, decomposition proceeds directly to scanning without another coding
+job. Every required final gate runs on the new commit;
 preflight, old passing evidence, and a successful integration are not substitutes.
+
+A looser match, for example on only the ID, the acceptance criteria, and the
+requirement IDs, would keep more work after a reworded decomposition. It is not
+used, because a title or a description can define scope. Change this rule only
+through a reviewed maintainer decision that records that tradeoff.
 
 ### Dependency Preflight
 

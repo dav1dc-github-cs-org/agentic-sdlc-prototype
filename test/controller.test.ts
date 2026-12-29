@@ -472,6 +472,55 @@ test('approved amendments preserve source, require fresh authority, and integrat
   assert.equal(platform.integrations, 1);
 });
 
+test('the status shows which completed tasks an integrated amendment kept and why it kept no other one', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, policy);
+  await controller.tick(123, intake(platform));
+  const permissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+  const requirements = [{ id: 'REQ-001', text: 'The first part works' }, { id: 'REQ-002', text: 'The second part works' }];
+  platform.finish({ plan: 'Implement both parts.', planPolicy: { ...permissions, requirements } });
+  await controller.tick(123);
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  const first = { id: 'first', title: 'First part', description: 'Independent', acceptance: ['Works'], dependsOn: [],
+    requirementIds: ['REQ-001'] };
+  const second = { id: 'second', title: 'Second part', description: 'Also independent', acceptance: ['Works'], dependsOn: [],
+    requirementIds: ['REQ-002'] };
+  platform.finish({ tasks: [first, second] });
+  await controller.tick(123);
+  for (const path of ['src/feature/first.ts', 'src/feature/second.ts']) {
+    platform.finish({ changes: [{ path, content: 'implemented' }] });
+    await controller.tick(123);
+  }
+  assert.equal(platform.stored!.state.phase, 'scanning');
+  platform.reply('/sdlc amend Add a third part.');
+  await controller.tick(123);
+  platform.finish({ plan: 'Implement three parts.', planPolicy: { ...permissions,
+    requirements: [...requirements, { id: 'REQ-003', text: 'The third part works' }] } });
+  await controller.tick(123);
+  platform.reply('/sdlc approve-amendment v2');
+  await controller.tick(123);
+  platform.finish({ integrationHash: 'e'.repeat(64) });
+  await controller.tick(123);
+  platform.finish({ tasks: [first, { ...second, title: 'Second part, reworded' }, { id: 'third', title: 'Third part',
+    description: 'New work', acceptance: ['Works'], dependsOn: [], requirementIds: ['REQ-003'] }] });
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.tasks.map(task => [task.id, task.completed]),
+    [['first', true], ['second', false], ['third', false]]);
+  assert.match(platform.outputs.get('status')!,
+    /Tasks: 1\/3\.[^\n]*\n\nAmendment v2 kept 1 of 2 completed tasks: `first`\. Not kept: `second` \(different title\)\.\n\n/);
+
+  // The record describes only the plan version that it was made for, and a full revision removes it.
+  platform.patch(state => { state.retention!.version = 1; });
+  await controller.tick(123);
+  assert.doesNotMatch(platform.outputs.get('status')!, /completed tasks/);
+  platform.patch(state => { state.retention!.version = 2; });
+  platform.reply('/sdlc revise Start again with one part.');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.retention, undefined);
+  assert.doesNotMatch(platform.outputs.get('status')!, /completed tasks/);
+});
+
 test('amendment approvals reject a moved baseline and explicit rejection preserves the implementation', async () => {
   const { platform, controller } = await coding();
   platform.reply('/sdlc amend Retain the feature with a narrower dependency policy.');

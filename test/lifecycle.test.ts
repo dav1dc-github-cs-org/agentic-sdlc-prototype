@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { approvePlan, makePlan } from '../src/domain.ts';
 import { lifecycleSchema, policySchema, type Cost } from '../src/contracts.ts';
-import { beginAmendment, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask, validateRequirementCoverage } from '../src/recovery.ts';
+import { beginAmendment, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask, validateRequirementCoverage } from '../src/recovery.ts';
 import {
   acceptDelegatedDecision, activeDecisions, assertCurrentResult, assertPublishable, createLifecycle, deferCost, executionHash, forgetCost, formatObservedModels, nextTask, observeCost, recordChange, recordSpend,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Task,
@@ -222,8 +222,95 @@ test('amendments retain only identical completed tasks whose original requiremen
     const retained = retainCompletedTasks(state, proposed);
     assert.equal(retained.every(task => task.completed), changed === 'none');
     if (changed !== 'none') assert.equal(retained.some(task => task.completed), false);
+    if (changed === 'legacy') {
+      assert.deepEqual(state.retention!.dropped.map(item => item.reasons), [['no structured requirements to compare'],
+        ['no structured requirements to compare']]);
+    }
     assert.equal(state.amendment, undefined);
   }
+});
+
+test('amendments keep each exact completed copy whose own requirements keep their text and record why others are not kept', () => {
+  const requirements = [{ id: 'REQ-001', text: 'The model works' }, { id: 'REQ-002', text: 'The API works' }];
+  const permissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+  const documented = { id: 'REQ-003', text: 'The API is documented' };
+  const setup = (bound: Record<string, string[]>, amended: typeof requirements) => {
+    const state = approvedState();
+    state.plan = makePlan('Original plan', 0, { ...permissions, requirements });
+    state.approval!.planHash = state.plan.hash;
+    state.tasks = state.tasks.map((task, index) => ({ ...task, completed: true, issueNumber: 124 + index,
+      ...(bound[task.id] ? { requirementIds: bound[task.id]! } : {}) }));
+    beginAmendment(state, { branch: 'main', sha: baseSha }, state.request, 'Amend the plan', true, false);
+    state.amendment!.status = 'integrated';
+    state.plan = makePlan('Amended plan', 1, { ...permissions, requirements: amended });
+    const copies: Task[] = state.tasks.map(task => ({ id: task.id, title: task.title, description: task.description,
+      acceptance: [...task.acceptance], dependsOn: [...task.dependsOn],
+      ...(task.requirementIds ? { requirementIds: [...task.requirementIds] } : {}), completed: false }));
+    return { state, copies };
+  };
+  const bound = { api: ['REQ-002'], model: ['REQ-001'] };
+  const extra: Task = { id: 'docs', title: 'Docs', description: 'Document the API', acceptance: ['Documented'], dependsOn: [],
+    requirementIds: ['REQ-003'], completed: false };
+
+  // A new requirement on a new task keeps the exact copies with their task issues.
+  let { state, copies } = setup(bound, [...requirements, documented]);
+  const retained = retainCompletedTasks(state, [...copies, extra]);
+  assert.deepEqual(retained.map(task => [task.id, task.completed, task.issueNumber]),
+    [['api', true, 124], ['model', true, 125], ['docs', false, undefined]]);
+  assert.deepEqual(state.retention, { version: 2, kept: ['api', 'model'], dropped: [] });
+  assert.deepEqual(state.retiredTasks, []);
+
+  // A changed requirement drops only the tasks that name it, and a dependent task whose dependency runs again.
+  ({ state, copies } = setup(bound, [requirements[0]!, { id: 'REQ-002', text: 'The API rejects invalid input' }]));
+  assert.deepEqual(retainCompletedTasks(state, copies).map(task => task.completed), [false, true]);
+  assert.deepEqual(state.retention, { version: 2, kept: ['model'],
+    dropped: [{ id: 'api', reasons: ['requirements changed: REQ-002'] }] });
+  assert.deepEqual(state.retiredTasks, [124]);
+  assert.deepEqual(lifecycleSchema.parse(JSON.parse(JSON.stringify(state))), JSON.parse(JSON.stringify(state)));
+  ({ state, copies } = setup(bound, [{ id: 'REQ-001', text: 'The model validates input' }, requirements[1]!]));
+  retainCompletedTasks(state, copies);
+  assert.deepEqual(state.retention, { version: 2, kept: [], dropped: [
+    { id: 'api', reasons: ['dependency model is not complete'] }, { id: 'model', reasons: ['requirements changed: REQ-001'] }] });
+
+  // A reworded copy is not kept, and the record names the fields that differ.
+  ({ state, copies } = setup(bound, requirements));
+  copies[1]!.title = 'Model layer';
+  copies[1]!.acceptance = ['The model stores items'];
+  retainCompletedTasks(state, copies);
+  assert.deepEqual(state.retention!.dropped, [{ id: 'api', reasons: ['dependency model is not complete'] },
+    { id: 'model', reasons: ['different title, acceptance'] }]);
+  for (const [field, value] of [['title', 'Model layer'], ['description', 'Store items'], ['acceptance', ['Stores items']],
+    ['dependsOn', ['api']], ['requirementIds', ['REQ-001', 'REQ-002']]] as const) {
+    ({ state, copies } = setup(bound, requirements));
+    Object.assign(copies[1]!, { [field]: value });
+    retainCompletedTasks(state, copies);
+    assert.deepEqual(state.retention!.dropped.find(item => item.id === 'model'), { id: 'model', reasons: [`different ${field}`] }, field);
+  }
+  assert.equal(requirementChange({ ...tasks[1]!, requirementIds: ['REQ-009'] }, state.plan, state.plan),
+    'requirements changed: REQ-009');
+  ({ state, copies } = setup(bound, [{ id: 'REQ-001', text: 'The model validates input' }, requirements[1]!]));
+  copies[1]!.requirementIds = ['REQ-001', 'REQ-002'];
+  retainCompletedTasks(state, [copies[1]!, { ...extra, id: 'endpoint', requirementIds: ['REQ-002'] }]);
+  assert.deepEqual(state.retention!.dropped, [{ id: 'api', reasons: ['no task with this ID'] },
+    { id: 'model', reasons: ['different requirementIds', 'requirements changed: REQ-001'] }]);
+  assert.deepEqual(state.retiredTasks, [124, 125]);
+
+  // A task that names no requirement keeps its work only while the whole requirement set is unchanged.
+  ({ state, copies } = setup({ api: ['REQ-001', 'REQ-002'] }, requirements));
+  retainCompletedTasks(state, copies);
+  assert.deepEqual(state.retention, { version: 2, kept: ['api', 'model'], dropped: [] });
+  const added = Array.from({ length: 12 }, (_, index) => ({ id: `REQ-${String(index + 3).padStart(3, '0')}`, text: 'Added' }));
+  ({ state, copies } = setup({ api: ['REQ-001', 'REQ-002'] }, [...requirements, ...added]));
+  retainCompletedTasks(state, copies);
+  assert.deepEqual(state.retention!.dropped, [{ id: 'api', reasons: ['dependency model is not complete'] }, { id: 'model',
+    reasons: ['requirements changed: REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011, REQ-012 and 2 more'] }]);
+
+  // Without completed work there is nothing to report, and an older record is removed.
+  ({ state, copies } = setup(bound, requirements));
+  for (const task of state.amendment!.tasks) task.completed = false;
+  state.retention = { version: 1, kept: [], dropped: [{ id: 'api', reasons: ['different title'] }] };
+  retainCompletedTasks(state, copies);
+  assert.equal(state.retention, undefined);
 });
 
 test('deferred costs preserve original job identity across interruption and serialization', () => {
