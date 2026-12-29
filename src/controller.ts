@@ -79,6 +79,16 @@ function quiescent(state: Lifecycle): boolean {
   return state.quiescent === true && finished(state) && !state.pendingCosts?.length;
 }
 
+// Shared by /sdlc retry and the status controls, so the status never offers a retry that would be rejected.
+function retryRefusal(state: Lifecycle): string | undefined {
+  if (state.phase !== 'blocked' || !state.resumePhase) return 'Lifecycle is not blocked';
+  if (state.amendment) return 'An amendment must complete before execution can resume';
+  if (state.recoveries?.some(recovery => ['waiting_approval', 'waiting_maintainer', 'exhausted', 'rejected'].includes(recovery.status))) {
+    return 'Recovery requires a changed remedy or an approved amendment; retry cannot change its authority';
+  }
+  return undefined;
+}
+
 function transientPlatformError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const candidate = error as Error & { status?: unknown; code?: unknown; cause?: { code?: unknown };
@@ -155,13 +165,19 @@ export class Controller {
     const comments = (await this.platform.comments(number)).sort((first, second) => first.id - second.id);
     const present = new Set(comments.map(comment => `comment:${comment.id}`));
     state.processedEvents = state.processedEvents.filter(key => present.has(key));
+    // One permission lookup per actor and tick, so repeated comments by one actor cannot multiply API calls.
+    const writers = new Map<string, Promise<boolean>>();
     for (const comment of comments) {
       const key = `comment:${comment.id}`;
       if (!comment.human || state.processedEvents.includes(key)) continue;
       const command = parseCommand(comment.body);
       if (!command) continue;
-      const maintainer = await this.platform.canWrite(comment.actor);
-      const requester = comment.actor.toLowerCase() === state.requester.toLowerCase();
+      const actor = comment.actor.toLowerCase();
+      if (!writers.has(actor)) writers.set(actor, this.platform.canWrite(comment.actor));
+      const maintainer = await writers.get(actor)!;
+      const requester = actor === state.requester.toLowerCase();
+      // A malformed command from any other actor stays an ordinary comment: no reply and no state write.
+      if (command.kind === 'invalid' && !maintainer && !requester) continue;
       state.processedEvents.push(key);
       if (!maintainer && !requester) {
         await this.platform.comment(number, key,
@@ -172,6 +188,9 @@ export class Controller {
       try {
         if (state.phase === 'pr_open') {
           throw new Error(`The feature pull request #${state.prNumber} is open; manage this change through PR review.`);
+        }
+        if (command.kind === 'invalid') {
+          throw new Error(`${command.reason} Edited comments are not read, so post the corrected command in a new comment.`);
         }
         if (command.kind === 'propose-maintenance') {
           if (!maintainer) throw new Error('Only maintainers can publish a baseline repair proposal');
@@ -251,14 +270,10 @@ export class Controller {
           await this.interrupt(record, command.kind === 'pause' ? 'paused' : 'cancelled');
         } else {
           if (!maintainer) throw new Error('Only maintainers can resume or retry execution');
-          const expected = command.kind === 'retry' ? 'blocked' : 'paused';
-          if (state.phase !== expected || !state.resumePhase) throw new Error(`Lifecycle is not ${expected}`);
-          if (command.kind === 'retry' && state.amendment) throw new Error('An amendment must complete before execution can resume');
-          if (command.kind === 'retry' && state.recoveries?.some(recovery =>
-              ['waiting_approval', 'waiting_maintainer', 'exhausted', 'rejected'].includes(recovery.status))) {
-            throw new Error('Recovery requires a changed remedy or an approved amendment; retry cannot change its authority');
-          }
-          state.phase = state.resumePhase;
+          const refusal = command.kind === 'retry' ? retryRefusal(state)
+            : state.phase !== 'paused' || !state.resumePhase ? 'Lifecycle is not paused' : undefined;
+          if (refusal) throw new Error(refusal);
+          state.phase = state.resumePhase!;
           if (state.job) this.retainCost(state, state.job);
           state.job = undefined;
           state.failures = 0;
@@ -869,7 +884,22 @@ export class Controller {
       (state.prNumber ? `Feature PR: #${state.prNumber}\n\n` : '') +
       (['pr_open', 'merged', 'cancelled'].includes(state.phase)
         ? 'This lifecycle no longer accepts `/sdlc` commands. Continue through pull request review.'
-        : 'Controls: `/sdlc pause`, `/sdlc resume`, `/sdlc cancel`, `/sdlc retry`, `/sdlc amend <feedback>`.'));
+        : this.controls(state)));
+  }
+
+  // Lists only commands the current state can accept; maintainer-only commands are marked.
+  private controls(state: Lifecycle): string {
+    const commands: string[] = [];
+    if (state.phase === 'awaiting_approval' && state.plan) commands.push(`\`/sdlc approve v${state.plan.version}\``);
+    if (state.phase === 'awaiting_amendment' && state.amendment?.plan) {
+      commands.push(`\`/sdlc approve-amendment v${state.amendment.version}\``, `\`/sdlc reject-amendment v${state.amendment.version}\``);
+    }
+    if (state.phase === 'paused' && state.resumePhase) commands.push('`/sdlc resume` (maintainer)');
+    if (!retryRefusal(state)) commands.push('`/sdlc retry` (maintainer)');
+    if (!['paused', 'blocked'].includes(state.phase)) commands.push('`/sdlc pause`');
+    if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
+    commands.push('`/sdlc revise <feedback>`', '`/sdlc cancel`');
+    return `Controls: ${commands.join(', ')}.`;
   }
 
   private request(issue: Issue): string { return this.requestText(issue.title, issue.body); }

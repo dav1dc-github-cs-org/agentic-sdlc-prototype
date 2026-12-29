@@ -378,7 +378,10 @@ trusted intake, even if they are not a repository writer. Writers may also
 approve. Among processed commands, those from other human authors receive an
 explicit rejection without authorizing a lifecycle change. Authorized authors
 also receive rejection feedback for invalid state, insufficient privileges for
-the command, or stale versions.
+the command, or stale versions. A comment from the requester or a writer that
+starts with `/sdlc` but matches no command form is also processed once: it gets
+a fixed usage reply that never quotes the comment. From any other author, such a
+comment stays an ordinary comment, with no reply and no state write.
 
 A first lifecycle can only be created from an authorized human label event, not
 from a later schedule or manual reconciliation. If the issue changes after that

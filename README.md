@@ -136,6 +136,12 @@ To change the approach, post a new comment:
 ```
 
 Only standalone commands in new, unedited human comments are accepted.
+When the requester or a writer posts a comment that starts with `/sdlc` but
+matches no command form, the controller replies once with the correct form and
+records the comment. Edited comments are not read, so post the corrected command
+as a new comment. A malformed command from any other account gets no reply. The
+status comment's `Controls:` line lists only the commands that the current state
+accepts.
 Ordinary discussion does not grant approval. An approval binds to the stored
 plan hash, not an editable issue comment. Editing the original issue after
 planning stops execution until the request is replanned.

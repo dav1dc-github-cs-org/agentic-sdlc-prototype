@@ -1004,6 +1004,14 @@ be run manually from the Actions tab, optionally for one issue, one
   correcting the cause. Structured approval, maintenance, unsafe-output and
   exhausted-recovery records reject unchanged retries. Do not use GitHub's rerun button on
   worker jobs: rerun attempts are deliberately excluded from trusted results.
+- The status comment's `Controls:` line lists only the commands that the
+  current state accepts. For example, it omits `/sdlc retry` while a recovery
+  record rejects it, and lists `/sdlc amend <feedback>` only after a plan approval.
+- A comment from the requester or a writer that starts with `/sdlc` but matches
+  no command form gets one `Command rejected:` reply with the correct form. The
+  controller records the comment and does not read edited comments, so post the
+  corrected command as a new comment. The same comment from any other account
+  stays an ordinary comment, with no reply and no state write.
 - If the default branch name changes, use full `/sdlc revise ...`. For scope or
   protected-path changes, choose a scoped amendment or full revision and approve
   the new plan. A trusted-baseline amendment requires a maintainer. Movement outside

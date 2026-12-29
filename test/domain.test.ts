@@ -45,11 +45,31 @@ test('plan tampering and approval outside the approval phase fail closed', () =>
 
 test('only standalone, exact approval commands are accepted', () => {
   assert.deepEqual(parseCommand('/sdlc approve v1'), { kind: 'approve', version: 1 });
+  for (const text of ['Please /sdlc approve v1', '```\n/sdlc approve v1\n```']) assert.equal(parseCommand(text), undefined);
   for (const text of [
-    'Please /sdlc approve v1', '/sdlc approve v0', '/sdlc approve v1\nextra',
-    '```\n/sdlc approve v1\n```', '/sdlc approve v99999999999999999999',
+    '/sdlc approve v0', '/sdlc approve v1\nextra', '/sdlc approve v99999999999999999999',
     '/sdlc approve v1 && whoami', '/sdlc APPROVE v1',
-  ]) assert.equal(parseCommand(text), undefined);
+  ]) assert.equal(parseCommand(text)?.kind, 'invalid');
+});
+
+test('a comment that starts with /sdlc but matches no command form returns a fixed usage reason', () => {
+  const reason = (text: string) => {
+    const command = parseCommand(text);
+    assert.ok(command?.kind === 'invalid', text);
+    return command.reason;
+  };
+  assert.equal(reason('/sdlc revise'), '`/sdlc revise` needs feedback text. Use `/sdlc revise <feedback>`.');
+  assert.equal(reason('/sdlc revise   \n  '), reason('/sdlc revise'));
+  assert.equal(reason('/sdlc approve'), '`/sdlc approve` needs a plan version and no other text, for example `/sdlc approve v1`.');
+  assert.equal(reason('/sdlc approve 1'), reason('/sdlc approve'));
+  assert.equal(reason('/sdlc amend'), '`/sdlc amend` needs feedback text. Use `/sdlc amend <feedback>`.');
+  assert.equal(reason('/sdlc pause now'), '`/sdlc pause` takes no other text.');
+  for (const text of ['/sdlc', '/sdlc unknown', '/sdlc constructor', '/sdlc <img src=x onerror=alert(1)>']) {
+    assert.match(reason(text), /^Unknown `\/sdlc` command\. Use /);
+    assert.doesNotMatch(reason(text), /unknown`|constructor|onerror/);
+  }
+  for (const text of ['Looks good to me.', '/sdlcapprove v1', 'See /sdlc revise above.']) assert.equal(parseCommand(text), undefined);
+  assert.deepEqual(parseCommand('/sdlc amend\nKeep the public API.'), { kind: 'amend', feedback: 'Keep the public API.' });
 });
 
 test('revision feedback and lifecycle controls are explicit', () => {
@@ -59,5 +79,4 @@ test('revision feedback and lifecycle controls are explicit', () => {
   for (const kind of ['pause', 'resume', 'cancel', 'retry']) {
     assert.deepEqual(parseCommand(`/sdlc ${kind}`), { kind });
   }
-  assert.equal(parseCommand('/sdlc revise   '), undefined);
 });

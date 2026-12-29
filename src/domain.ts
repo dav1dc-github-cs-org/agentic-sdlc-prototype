@@ -27,7 +27,22 @@ export type Command =
   | { kind: 'amend'; feedback: string }
   | { kind: 'propose-maintenance'; recoveryId: string; hash: string }
   | { kind: 'revise'; feedback: string }
-  | { kind: 'pause' | 'resume' | 'cancel' | 'retry' };
+  | { kind: 'pause' | 'resume' | 'cancel' | 'retry' }
+  | { kind: 'invalid'; reason: string };
+
+// Fixed text only: a reply never repeats any part of the rejected comment.
+const commandUsage = new Map<string, string>([
+  ['approve', '`/sdlc approve` needs a plan version and no other text, for example `/sdlc approve v1`.'],
+  ['approve-amendment', '`/sdlc approve-amendment` needs an amendment version and no other text, for example `/sdlc approve-amendment v2`.'],
+  ['reject-amendment', '`/sdlc reject-amendment` needs an amendment version and no other text, for example `/sdlc reject-amendment v2`.'],
+  ['amend', '`/sdlc amend` needs feedback text. Use `/sdlc amend <feedback>`.'],
+  ['revise', '`/sdlc revise` needs feedback text. Use `/sdlc revise <feedback>`.'],
+  ['propose-maintenance', '`/sdlc propose-maintenance` needs the recovery ID and the 64-character patch hash from the proposal comment, and no other text.'],
+  ...(['pause', 'resume', 'cancel', 'retry'] as const).map(kind => [kind, `\`/sdlc ${kind}\` takes no other text.`] as const),
+]);
+const unknownCommand = 'Unknown `/sdlc` command. Use `/sdlc approve v<N>`, `/sdlc revise <feedback>`, `/sdlc amend <feedback>`, ' +
+  '`/sdlc approve-amendment v<N>`, `/sdlc reject-amendment v<N>`, `/sdlc pause`, `/sdlc resume`, `/sdlc cancel`, ' +
+  '`/sdlc retry`, or `/sdlc propose-maintenance <recovery-id> <patch-hash>`.';
 
 export function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -62,7 +77,7 @@ export function parseCommand(body: string): Command | undefined {
   if (amendment && Number.isSafeInteger(Number(amendment[2]))) return {
     kind: amendment[1] as 'approve-amendment' | 'reject-amendment', version: Number(amendment[2]),
   };
-  const change = /^\/sdlc amend ([\s\S]+)$/.exec(text);
+  const change = /^\/sdlc amend\s+([\s\S]+)$/.exec(text);
   if (change?.[1]?.trim()) return { kind: 'amend', feedback: change[1].trim() };
   const approval = /^\/sdlc approve v([1-9]\d*)$/.exec(text);
   if (approval && Number.isSafeInteger(Number(approval[1]))) {
@@ -72,7 +87,9 @@ export function parseCommand(body: string): Command | undefined {
   if (revision?.[1]?.trim()) return { kind: 'revise', feedback: revision[1].trim() };
   const control = /^\/sdlc (pause|resume|cancel|retry)$/.exec(text);
   if (control) return { kind: control[1] as 'pause' | 'resume' | 'cancel' | 'retry' };
-  return undefined;
+  // Text that only mentions /sdlc stays an ordinary comment; a comment that starts with it is a failed command.
+  if (!/^\/sdlc(?:\s|$)/.test(text)) return undefined;
+  return { kind: 'invalid', reason: commandUsage.get(/^\/sdlc\s+(\S+)/.exec(text)?.[1] ?? '') ?? unknownCommand };
 }
 
 export function approvePlan(input: {

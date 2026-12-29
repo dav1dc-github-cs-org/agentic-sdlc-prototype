@@ -36,11 +36,11 @@ class FakePlatform implements Platform {
   trustedChange = false;
   disposition: 'open' | 'closed' | 'merged' = 'open';
   // GitHub.comment() also reads the issue comments, so each call here is at least one comment read.
-  calls = { issue: 0, comments: 0, comment: 0, pullRequest: 0 };
+  calls = { issue: 0, comments: 0, comment: 0, pullRequest: 0, canWrite: 0 };
   commentFailure?: unknown;
   async issue() { this.calls.issue += 1; return this.input; }
   async comments() { this.calls.comments += 1; return this.messages; }
-  async canWrite(actor: string) { return actor === 'maintainer'; }
+  async canWrite(actor: string) { this.calls.canWrite += 1; return actor === 'maintainer'; }
   async baseline() { return { branch: 'main', sha: this.baselineSha }; }
   async baselineTests() { return this.immutableTests; }
   async integration() { return 'e'.repeat(64); }
@@ -284,6 +284,62 @@ test('controller routes verified recovery and rejects unchanged retries without 
   assert.equal(platform.dispatched.length, dispatched);
   assert.match(platform.outputs.get('comment:2')!, /retry cannot change its authority/);
   assert.equal(platform.stored!.state.recoveries![0]!.attempts, 1);
+  assert.equal(platform.stored!.state.recoveries![0]!.status, 'exhausted');
+  assert.match(platform.outputs.get('status')!, /^Controls: `\/sdlc amend <feedback>`, `\/sdlc revise <feedback>`, `\/sdlc cancel`\.$/m);
+});
+
+test('status controls list only the commands that the current state accepts', async () => {
+  const controls = (platform: FakePlatform) => /^Controls: .*$/m.exec(platform.outputs.get('status')!)?.[0];
+  const { platform, controller } = await planned();
+  assert.equal(controls(platform), 'Controls: `/sdlc approve v1`, `/sdlc pause`, `/sdlc revise <feedback>`, `/sdlc cancel`.');
+  platform.reply('/sdlc pause');
+  await controller.tick(123);
+  assert.equal(controls(platform), 'Controls: `/sdlc resume` (maintainer), `/sdlc revise <feedback>`, `/sdlc cancel`.');
+  const approved = await coding();
+  approved.platform.patch(state => { state.phase = 'blocked'; state.resumePhase = 'coding'; });
+  await approved.controller.tick(123);
+  assert.equal(controls(approved.platform),
+    'Controls: `/sdlc retry` (maintainer), `/sdlc amend <feedback>`, `/sdlc revise <feedback>`, `/sdlc cancel`.');
+});
+
+test('malformed commands get one recorded reply for authorized actors and none for other actors', async () => {
+  const { platform, controller } = await planned();
+  const plan = platform.stored!.state.plan;
+  platform.reply('/sdlc revise');
+  platform.reply('/sdlc approve 1', 'maintainer');
+  platform.reply('/sdlc revise', 'stranger');
+  platform.reply('/sdlc unknown', 'stranger');
+  const lookups = platform.calls.canWrite;
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+  assert.deepEqual(platform.stored!.state.plan, plan);
+  assert.deepEqual(platform.stored!.state.processedEvents, ['comment:1', 'comment:2']);
+  assert.match(platform.outputs.get('comment:1')!,
+    /^Command rejected: `\/sdlc revise` needs feedback text\. .* Edited comments are not read, so post the corrected command in a new comment\.$/);
+  assert.match(platform.outputs.get('comment:2')!, /^Command rejected: `\/sdlc approve` needs a plan version/);
+  assert.equal(platform.outputs.has('comment:3'), false);
+  assert.equal(platform.outputs.has('comment:4'), false);
+  // The requester, the maintainer, and one lookup shared by both comments of the other actor.
+  assert.equal(platform.calls.canWrite, lookups + 3);
+  platform.outputs.delete('comment:1');
+  platform.outputs.delete('comment:2');
+  const version = platform.version;
+  await controller.tick(123);
+  assert.equal(platform.outputs.has('comment:1'), false);
+  assert.equal(platform.outputs.has('comment:2'), false);
+  assert.equal(platform.version, version);
+  platform.reply('/sdlc revise Keep the existing API.');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.feedback, 'Keep the existing API.');
+  assert.equal(platform.stored!.state.phase, 'researching');
+});
+
+test('a malformed command on an open feature PR gets the PR review rejection', async () => {
+  const { platform, controller } = await planned();
+  platform.patch(state => { state.phase = 'pr_open'; state.prNumber = 126; });
+  platform.reply('/sdlc revise');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:1')!, /^Command rejected: The feature pull request #126 is open/);
 });
 
 test('controller accepts an exact approved decision, persists it, and resumes with old evidence invalidated', async () => {
