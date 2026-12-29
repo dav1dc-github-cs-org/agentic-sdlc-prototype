@@ -980,7 +980,8 @@ flowchart TD
   plan and workflow. Stale proposals can be replaced with higher versions.
   Research treats the approved plan and the recorded `/sdlc revise` feedback as
   newer than the issue text. The proposal comment shows the requirement diff
-  against the approved plan, the other changed policy fields, and a retention
+  against the approved plan as escaped JSON strings, so whitespace and
+  invisible characters show, the other changed policy fields, and a retention
   preview for exact copies; it is display only and the plan hash stays the
   approval binding.
   Three-way integration preserves disjoint work; actual overlapping application

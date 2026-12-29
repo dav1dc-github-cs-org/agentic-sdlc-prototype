@@ -561,8 +561,8 @@ test('amendment proposals show the requirement diff and retention preview, and r
   const proposal = platform.outputs.get('amendment:3')!;
   assert.ok(proposal.includes('\n```\n\n### Changes from approved plan v2\n\n' +
     'Requirement changes: added REQ-004; removed REQ-003; changed REQ-001.\n\n```diff\n' +
-    '-REQ-001: The CLI prints a summary\n+REQ-001: The CLI prints a JSON summary\n-REQ-003: The CLI writes a log file\n' +
-    '+REQ-004: The CLI accepts a --verbose flag\n```\n\n' +
+    '-REQ-001: "The CLI prints a summary"\n+REQ-001: "The CLI prints a JSON summary"\n-REQ-003: "The CLI writes a log file"\n' +
+    '+REQ-004: "The CLI accepts a --verbose flag"\n```\n\n' +
     'Changed plan policy fields: `allowTaskSplits` (false to true). The permissions above show the proposed values.\n\n' +
     'If decomposition copies each completed task unchanged, the controller keeps 0 of 1 completed tasks. ' +
     'Not kept: `first` (requirements changed: REQ-001). Decomposition after integration decides, and the issue status then shows ' +

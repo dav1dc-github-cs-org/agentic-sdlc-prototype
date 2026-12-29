@@ -344,13 +344,13 @@ test('amendment proposals show each requirement and policy change and preview wh
     { ...permissions, allowTaskSplits: true, vendorSecurityPatches: ['GHSA-aaaa-bbbb-cccc'],
       requirements: [{ id: 'REQ-004', text: 'Added' }, { id: 'REQ-001', text: 'The model\n+REQ-009: forged\tvalidates' },
         requirements[1]!] }, bound);
-  assert.match(changed, /\n\nRequirement changes: added REQ-004; removed REQ-003; changed REQ-001\.\n\n```diff\n-REQ-001: The model works\n/);
-  assert.match(changed, /\n\+REQ-001: The model \+REQ-009: forged validates\n-REQ-003: Removed\n\+REQ-004: Added\n```\n\n/);
+  assert.match(changed, /\n\nRequirement changes: added REQ-004; removed REQ-003; changed REQ-001\.\n\n```diff\n-REQ-001: "The model works"\n/);
+  assert.match(changed, /\n\+REQ-001: "The model\\n\+REQ-009: forged\\tvalidates"\n-REQ-003: "Removed"\n\+REQ-004: "Added"\n```\n\n/);
   assert.doesNotMatch(changed, /REQ-002|^\+REQ-009/m);
   assert.match(changed, /\n\nChanged plan policy fields: `allowTaskSplits` \(false to true\), `vendorSecurityPatches`\. The permissions above show the proposed values\.\n\n/);
   assert.match(changed, /keeps 0 of 2 completed tasks\. Not kept: `api` \(dependency model is not complete\), `model` \(requirements changed: REQ-001\)\./);
   assert.match(describe(undefined, permissions), /Changed plan policy fields: `allowTaskSplits` \(absent to false\), `dependencies`, `vendorSecurityPatches`\./);
-  assert.match(describe(undefined, { ...permissions, requirements }, bound), /\n\nRequirement changes: added REQ-001, REQ-002\.\n\n```diff\n\+REQ-001: The model works\n\+REQ-002: The API works\n```\n\n[^\n]*\n\nIf decomposition copies each completed task unchanged, the controller keeps 0 of 2 completed tasks\. Not kept: `api` \(no structured requirements to compare\), `model` \(no structured requirements to compare\)\./);
+  assert.match(describe(undefined, { ...permissions, requirements }, bound), /\n\nRequirement changes: added REQ-001, REQ-002\.\n\n```diff\n\+REQ-001: "The model works"\n\+REQ-002: "The API works"\n```\n\n[^\n]*\n\nIf decomposition copies each completed task unchanged, the controller keeps 0 of 2 completed tasks\. Not kept: `api` \(no structured requirements to compare\), `model` \(no structured requirements to compare\)\./);
 
   // The diff shows a sorted prefix within its budget, and its fence is longer than any backtick run in the text.
   const long = (id: string, text: string) => ({ id, text: text.repeat(1000) });
@@ -358,12 +358,29 @@ test('amendment proposals show each requirement and policy change and preview wh
     long('REQ-004', 'd'), { id: 'REQ-005', text: 'Old' }] }, { ...permissions, requirements: [long('REQ-001', 'e'),
     long('REQ-002', 'f'), long('REQ-003', 'g'), long('REQ-004', 'h'), { id: 'REQ-005', text: 'New' }] });
   assert.match(capped, /\n\nRequirement changes: changed REQ-001, REQ-002, REQ-003, REQ-004, REQ-005\.\n\n/);
-  assert.match(capped, /\n\+REQ-003: g{1000}\n```\n\n2 more changed requirements are not shown\.\n\n/);
+  assert.match(capped, /\n\+REQ-003: "g{1000}"\n```\n\n2 more changed requirements are not shown\.\n\n/);
   assert.doesNotMatch(capped, /REQ-004:|REQ-005:/);
   assert.ok(capped.length < 9000);
   const fenced = describe({ ...permissions, requirements: [{ id: 'REQ-001', text: 'Use ````code```` here' }] },
     { ...permissions, requirements: [{ id: 'REQ-001', text: 'Use `code` here' }] });
-  assert.match(fenced, /\n`````diff\n-REQ-001: Use ````code```` here\n\+REQ-001: Use `code` here\n`````\n\n/);
+  assert.match(fenced, /\n`````diff\n-REQ-001: "Use ````code```` here"\n\+REQ-001: "Use `code` here"\n`````\n\n/);
+
+  // Each text is a JSON string with each invisible character escaped, so a whitespace change shows and a line or
+  // paragraph separator cannot start a forged line.
+  const spaced = describe({ ...permissions, requirements: [{ id: 'REQ-001', text: 'Reject "a  b" ' },
+    { id: 'REQ-002', text: 'a b' }, { id: 'REQ-003', text: 'ab' }] }, { ...permissions, requirements: [
+    { id: 'REQ-001', text: 'Reject "a b"' }, { id: 'REQ-002', text: 'a\u00a0b' },
+    { id: 'REQ-003', text: 'a\u034fb\u0085\u2028+REQ-009: forged\u{E0001}' }] });
+  assert.match(spaced, /```diff\n-REQ-001: "Reject \\"a {2}b\\" "\n\+REQ-001: "Reject \\"a b\\""\n-REQ-002: "a b"\n\+REQ-002: "a\\u00a0b"\n/);
+  assert.match(spaced, /\n-REQ-003: "ab"\n\+REQ-003: "a\\u034fb\\u0085\\u2028\+REQ-009: forged\\udb40\\udc01"\n```\n\n/);
+  assert.doesNotMatch(spaced, /[\u00a0\u034f\u0085\u2028]|^\+REQ-009/mu);
+
+  // When escapes make the first change longer than the budget, no empty diff is shown.
+  const hidden = '\u200b'.repeat(700);
+  const unseen = describe({ ...permissions, requirements: [{ id: 'REQ-001', text: `a${hidden}` }] },
+    { ...permissions, requirements: [{ id: 'REQ-001', text: `b${hidden}` }] });
+  assert.match(unseen, /\n\nRequirement changes: changed REQ-001\.\n\n1 changed requirement is not shown\.\n\n/);
+  assert.doesNotMatch(unseen, /```/);
 });
 
 test('revision history keeps the newest accepted feedback within its count and size budgets', () => {

@@ -178,7 +178,10 @@ export function retainCompletedTasks(state: Lifecycle, tasks: Task[]): Task[] {
   return result.tasks;
 }
 
-const flat = (value: string) => value.replace(/\s+/g, ' ').trim();
+// A JSON string that also escapes every other control, format, separator, or default-ignorable character except the
+// space, so that whitespace and invisible characters show and no text can start a new diff line.
+const quoted = (value: string) => JSON.stringify(value).replace(/[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}]/gu,
+  char => char === ' ' ? char : char.split('').map(unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
 
 // Display only: the approver sees each changed requirement and plan-policy field, and which completed tasks can keep
 // their work. The hash rules do not change. The diff is bounded so that the whole comment stays within GitHub's limit.
@@ -200,12 +203,13 @@ export function describeAmendment(amendment: Amendment): string {
     let diff = '';
     let omitted = 0;
     for (const id of differs) {
-      const lines = [...before.has(id) ? [`-${id}: ${flat(before.get(id)!)}`] : [], ...after.has(id) ? [`+${id}: ${flat(after.get(id)!)}`] : []];
+      const lines = [...before.has(id) ? [`-${id}: ${quoted(before.get(id)!)}`] : [], ...after.has(id) ? [`+${id}: ${quoted(after.get(id)!)}`] : []];
       if (omitted || diff.length + lines.join('\n').length + 1 > 8000) omitted += 1;
       else diff += `${diff ? '\n' : ''}${lines.join('\n')}`;
     }
     const fence = '`'.repeat(Math.max(3, ...[...diff.matchAll(/`+/g)].map(match => match[0].length + 1)));
-    sections.push(`${fence}diff\n${diff}\n${fence}` + (omitted ? `\n\n${omitted} more changed requirements are not shown.` : ''));
+    if (diff) sections.push(`${fence}diff\n${diff}\n${fence}`);
+    if (omitted) sections.push(`${omitted} ${diff ? 'more ' : ''}changed ${omitted === 1 ? 'requirement is' : 'requirements are'} not shown.`);
   }
   type Field = keyof NonNullable<Plan['policy']>;
   const fields = [...new Set([...Object.keys(previous.policy ?? {}), ...Object.keys(plan.policy ?? {})] as Field[])]

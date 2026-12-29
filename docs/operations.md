@@ -1192,9 +1192,13 @@ repair permissions, dependency declarations, and a hash covering all of them.
 
 Below the plan, the amendment comment has a section "Changes from approved plan
 vN". It lists the added, removed, and changed requirement IDs and shows a diff of
-their text, one line for each requirement, in ID order. The diff is limited to
-8000 characters: a note gives the number of changes that it does not show, and
-the JSON block above has every requirement. The section names each other
+their text, one line for each requirement, in ID order. Each text is a JSON
+string. Spaces show as typed, and line breaks, tabs, and other invisible
+characters show as escapes such as `\n` or `\u00a0`, so a change in whitespace
+is visible. Characters that only look alike, such as letters from different
+scripts, are not marked. The diff is limited to 8000 characters, escapes
+included: a note gives the number of changes that it does not show, and the
+JSON block above has every requirement. The section names each other
 plan-policy field that changed, with the old and new values of a scalar field
 such as `allowTaskSplits`. It ends with a preview of the completed tasks that
 the controller keeps if decomposition copies each completed task unchanged, and
