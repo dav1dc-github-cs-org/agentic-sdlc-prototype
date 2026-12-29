@@ -1196,6 +1196,10 @@ revision decisions; it grants nothing, and approval still binds the plan hash.
 A later revision appends to it. Version-1 records cannot carry it, records
 without it load unchanged, and older strict readers reject it.
 
+Recovery blockers can use the diagnostic tools `audit` and `secrets`, for a
+failed dependency audit and a secret finding. Older strict readers reject a
+stored recovery with either value, so rollback must retain them.
+
 The storage adapter returns a transient `needsMigration` flag alongside the
 original file SHA. Only the controller saves the upgrade, before any command,
 PR processing, or terminal-state early return. This includes `pr_open`, `merged`,

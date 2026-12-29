@@ -1007,6 +1007,12 @@ approved plan and its own feedback. Older strict readers, including workers of
 the older revision, reject it, so drain older runs before deployment and retain
 the field in any rollback.
 
+Structured scan blockers add the diagnostic `tool` values `audit` and `secrets`
+to version 2. A recovery for a failed dependency audit or a secret finding
+stores them in its blocker. Records without them load unchanged. Older strict
+readers reject a record that has them, so drain older runs before deployment
+and retain both values in any rollback.
+
 For an existing installation:
 
 1. Set `SDLC_ENABLED=false`. Wait for running controller and worker jobs to
