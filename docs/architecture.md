@@ -1065,6 +1065,14 @@ an upgrade. Migration is idempotent: an uncommitted write can be retried, a lost
 acknowledgement is resolved by reloading, and stale writers fail the existing
 SHA concurrency check. The flag is not stored in the lifecycle JSON.
 
+Optional `quiescent: true` is stored. The controller sets it once a `merged`
+lifecycle, or a `cancelled` lifecycle without a feature PR, has no pending costs
+and its final status write succeeds. Later reconciliations stop after the state
+read and any migration write, so a finished record costs one read and no issue,
+comment, or PR request. A `cancelled` lifecycle with a feature PR never becomes
+quiescent, because a reopened PR can still merge. The stored record still blocks
+a second lifecycle for the same issue.
+
 The migration does not authorize new work or relax trusted-revision checks.
 Deploy only after older controller and worker runs are idle, following
 [State Upgrades](operations.md#state-upgrades).

@@ -70,6 +70,15 @@ const stages: Partial<Record<Phase, Stage>> = {
 };
 const terminalPhases: Phase[] = ['cancelled', 'merged'];
 
+// No command, label or PR event can change the phase of these lifecycles again; only pending costs can still settle.
+function finished(state: Lifecycle): boolean {
+  return state.phase === 'merged' || state.phase === 'cancelled' && !state.prNumber;
+}
+
+function quiescent(state: Lifecycle): boolean {
+  return state.quiescent === true && finished(state) && !state.pendingCosts?.length;
+}
+
 function transientPlatformError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const candidate = error as Error & { status?: unknown; code?: unknown; cause?: { code?: unknown };
@@ -96,9 +105,11 @@ export class Controller {
   }
 
   async tick(number: number, intake?: Intake): Promise<void> {
-    const issue = await this.platform.issue(number);
     let record = await this.platform.load(number);
     if (record?.needsMigration) await this.platform.save(record);
+    // Returning here still finds the stored record, so a relabel or a new receipt cannot start a second lifecycle.
+    if (record && quiescent(record.state)) return;
+    const issue = await this.platform.issue(number);
     if (!record) {
       if (!intake || intake.issueNumber !== number || !issue.open || !issue.labeled ||
           issue.author.toLowerCase() !== intake.requester.toLowerCase() || !await this.platform.canWrite(intake.actor)) return;
@@ -110,8 +121,13 @@ export class Controller {
     }
     const state = record.state;
     await this.reconcileCosts(record);
-    if (state.phase === 'merged' || state.phase === 'cancelled' && !state.prNumber) {
+    if (finished(state)) {
       await this.status(state);
+      // Only a successful final status write makes the record quiescent; a failed write is retried by the next scan.
+      if (!state.pendingCosts?.length && !state.quiescent) {
+        state.quiescent = true;
+        await this.platform.save(record);
+      }
       return;
     }
     if (state.prNumber) {

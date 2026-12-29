@@ -154,6 +154,8 @@ test('migration rejects malformed costs, unknown versions, and unexpected author
     { ...state, spend: { ...state.spend, credits: Infinity } },
     { ...state, spend: { ...state.spend, credits: NaN } },
     { ...state, spend: { ...state.spend, runnerMs: -1 } },
+    { ...legacy, quiescent: true },
+    { ...state, quiescent: false },
   ]) assert.throws(() => migrateLifecycle(input));
   assert.throws(() => lifecycleSchema.parse(legacy));
 });

@@ -131,6 +131,8 @@ export interface Lifecycle {
   resumePhase?: Phase;
   error?: string;
   prNumber?: number;
+  // Set after a finished lifecycle settles its costs and writes its final status; scans then stop after the state read.
+  quiescent?: true;
 }
 
 export function createLifecycle(issueNumber: number, requester: string, request: string, baseSha: string, baseBranch = 'main',

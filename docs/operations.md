@@ -895,7 +895,8 @@ version-1 records with or without `spend`, validates their complete structure,
 and upgrades them in memory. Workers only read; the controller persists upgrades
 using the original state-file SHA before processing commands, PR disposition, or
 terminal-state early returns. Scheduled reconciliation includes all stored issue
-records, even when their issues or PRs are closed.
+records, even when their issues or PRs are closed. For a quiescent finished
+record, it reads only the state file, as described below.
 
 Existing cost totals and `job.costedRun` receipts are preserved. Records without
 `spend` start a new recorded-cost tally with `spend.historyComplete: false`.
@@ -938,6 +939,19 @@ never inferred from old prose, and new preflight is not backfilled as evidence.
 Older strict readers cannot load the new fields or phases. Drain old runs and
 deploy controller, worker, policy, profiles, Markdown workflow and generated
 lockfile together. Preserve these readers in any rollback.
+
+Quiescent finished records add optional `quiescent: true` to version 2. The
+controller sets it on a `merged` lifecycle, or a `cancelled` lifecycle without
+a feature PR, after its pending costs settle and its final status comment write
+succeeds. Later reconciliations read the state file, persist any migration, and
+return before they read the issue, its comments, or the PR. A failed status or
+state write leaves the field unset, so the next scan tries again. A `cancelled`
+lifecycle with a feature PR stays in the full scan, because a reopened PR can
+still merge. A relabel or a new receipt still finds the stored record, so it
+cannot start a second lifecycle. The first scan after deployment writes the
+field once for each finished record; no counters, approvals, or costs change.
+Older strict version-2 readers reject the field, so drain older runs before
+deployment and retain `quiescent` support in any rollback.
 
 For an existing installation:
 

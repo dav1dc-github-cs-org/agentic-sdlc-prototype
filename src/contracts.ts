@@ -347,6 +347,7 @@ export const lifecycleSchema = z.object({
   maintenanceRecovery: jobSchema.shape.id.optional(),
   feedback: z.string().max(24000), resumePhase: phaseSchema.optional(), error: z.string().max(12000).optional(),
   prNumber: numberSchema.optional(),
+  quiescent: z.literal(true).optional(),
 }).strict() satisfies z.ZodType<Lifecycle>;
 
 const storedLifecycleSchema = z.discriminatedUnion('schemaVersion', [
@@ -356,7 +357,7 @@ const storedLifecycleSchema = z.discriminatedUnion('schemaVersion', [
     dependencyChoices: z.never().optional(), dependencyPatches: z.never().optional(),
     amendment: z.never().optional(), amendmentHistory: z.never().optional(), decisionHistory: z.never().optional(),
     preflight: z.never().optional(), vendorRepair: z.never().optional(),
-    maintenanceRecovery: z.never().optional(), planVersion: z.never().optional() }),
+    maintenanceRecovery: z.never().optional(), planVersion: z.never().optional(), quiescent: z.never().optional() }),
 ]);
 
 export function migrateLifecycle(input: unknown): Lifecycle {

@@ -35,8 +35,11 @@ class FakePlatform implements Platform {
   immutableTests: string[] = [];
   trustedChange = false;
   disposition: 'open' | 'closed' | 'merged' = 'open';
-  async issue() { return this.input; }
-  async comments() { return this.messages; }
+  // GitHub.comment() also reads the issue comments, so each call here is at least one comment read.
+  calls = { issue: 0, comments: 0, comment: 0, pullRequest: 0 };
+  commentFailure?: unknown;
+  async issue() { this.calls.issue += 1; return this.input; }
+  async comments() { this.calls.comments += 1; return this.messages; }
   async canWrite(actor: string) { return actor === 'maintainer'; }
   async baseline() { return { branch: 'main', sha: this.baselineSha }; }
   async baselineTests() { return this.immutableTests; }
@@ -74,7 +77,11 @@ class FakePlatform implements Platform {
     change(state);
     this.raw = JSON.stringify(state);
   }
-  async comment(_number: number, key: string, body: string) { this.outputs.set(key, body); }
+  async comment(_number: number, key: string, body: string) {
+    this.calls.comment += 1;
+    if (this.commentFailure) throw this.commentFailure;
+    this.outputs.set(key, body);
+  }
   async task(_state: Lifecycle, task: Task) { return task.id === 'first' ? 124 : 125; }
   linked = 0;
   async linkTasks() { this.linked += 1; }
@@ -104,7 +111,7 @@ class FakePlatform implements Platform {
     return this.changed.toString(16).padStart(40, '0');
   }
   async publish() { this.published += 1; return 126; }
-  async pullRequest() { return this.disposition; }
+  async pullRequest() { this.calls.pullRequest += 1; return this.disposition; }
   async closeTasks() { this.closedTasks += 1; }
   async retireTasks(numbers: number[]) { this.retired.push(...numbers); }
   reply(body: string, actor = 'requester') {
@@ -686,14 +693,16 @@ test('legacy waiting and terminal lifecycles are migrated once without restartin
     platform.raw = JSON.stringify({ ...state, schemaVersion: 1, spend: undefined });
     const version = Number(platform.version);
     const dispatched = platform.dispatched.length;
+    // A finished record also saves its quiescent mark once, after the final status write.
+    const writes = phase === 'merged' || phase === 'cancelled' ? 2 : 1;
     await controller.tick(123);
     assert.deepEqual(platform.stored!.state, { ...state, spend: {
       runs: 0, runnerMs: 0, credits: 0, nearLimit: 0, preempted: 0, historyComplete: false,
-    } });
+    }, ...writes === 2 ? { quiescent: true } : {} });
     assert.match(platform.outputs.get('status')!, /Recorded cost \(earlier costs unavailable\)/);
-    assert.equal(Number(platform.version), version + 1);
+    assert.equal(Number(platform.version), version + writes);
     await controller.tick(123);
-    assert.equal(Number(platform.version), version + 1);
+    assert.equal(Number(platform.version), version + writes);
     assert.equal(platform.dispatched.length, dispatched);
     assert.equal(platform.published, 0);
   }
@@ -779,6 +788,7 @@ test('controller entry point isolates corrupt state and migrates closed issues i
   const current = { ...createLifecycle(3, 'requester', 'Feature', baseSha), phase: 'merged' };
   const fixture = controllerProcessFixture({ 1: legacy, 2: valid, 3: current });
   try {
+    let requests = 0;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = fixture.execute();
       assert.equal(result.status, 1, result.stderr);
@@ -789,18 +799,26 @@ test('controller entry point isolates corrupt state and migrates closed issues i
       assert.match(result.stdout, /Reconciled issue #3/);
       const saved = fixture.read();
       assert.deepEqual(saved.states['1'], legacy);
-      assert.deepEqual(saved.states['2'], migrateLifecycle(JSON.parse(JSON.stringify(valid))));
-      assert.deepEqual(saved.states['3'], current);
+      assert.deepEqual(saved.states['2'], { ...migrateLifecycle(JSON.parse(JSON.stringify(valid))), quiescent: true });
+      assert.deepEqual(saved.states['3'], { ...current, quiescent: true });
       assert.deepEqual(saved.writes, [
         'PUT /repos/owner/repo/contents/issues/2.json',
-        'POST /repos/owner/repo/issues/2/comments', 'POST /repos/owner/repo/issues/3/comments',
+        'POST /repos/owner/repo/issues/2/comments', 'PUT /repos/owner/repo/contents/issues/2.json',
+        'POST /repos/owner/repo/issues/3/comments', 'PUT /repos/owner/repo/contents/issues/3.json',
       ]);
       assert.match(saved.comments['2'][0].body, /earlier costs unavailable/);
+      // A quiescent record costs one state read: no issue, comment, or PR request follows it.
+      if (attempt === 1) {
+        assert.deepEqual(saved.requests.slice(requests).filter((request: string) => /\/issues\/[23]\b/.test(request)), [
+          'GET /repos/owner/repo/contents/issues/2.json', 'GET /repos/owner/repo/contents/issues/3.json',
+        ]);
+      }
+      requests = saved.requests.length;
     }
     const selected = fixture.execute({ SDLC_ISSUE: '2' });
     assert.equal(selected.status, 0, selected.stderr);
     assert.equal(selected.stdout.trim(), 'Reconciled issue #2');
-    assert.equal(fixture.read().writes.length, 3);
+    assert.equal(fixture.read().writes.length, 5);
   } finally { fixture.dispose(); }
 });
 
@@ -817,9 +835,10 @@ test('controller entry point recovers a committed migration after losing its ack
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const recovered = fixture.execute();
       assert.equal(recovered.status, 0, recovered.stderr);
-      assert.deepEqual(fixture.read().states, saved.states);
+      assert.deepEqual(fixture.read().states, { 1: { ...saved.states['1'], quiescent: true } });
       assert.deepEqual(fixture.read().writes, [
         'PUT /repos/owner/repo/contents/issues/1.json', 'POST /repos/owner/repo/issues/1/comments',
+        'PUT /repos/owner/repo/contents/issues/1.json',
       ]);
     }
   } finally { fixture.dispose(); }
@@ -859,11 +878,40 @@ test('controller entry point selects only the issue named by each supported even
       assert.equal(result.stdout.trim(), 'Reconciled issue #2');
       assert.deepEqual(fixture.read().states['1'], JSON.parse(JSON.stringify(states['1'])));
       assert.equal(fixture.read().states['2'].schemaVersion, 2);
+      assert.equal(fixture.read().states['2'].quiescent, true);
       assert.deepEqual(fixture.read().writes, [
         'PUT /repos/owner/repo/contents/issues/2.json', 'POST /repos/owner/repo/issues/2/comments',
+        'PUT /repos/owner/repo/contents/issues/2.json',
       ]);
     } finally { fixture.dispose(); }
   }
+});
+
+test('controller entry point reads only the state of quiescent records and fully reconciles active ones', () => {
+  const finished = (number: number, phase: 'merged' | 'cancelled') =>
+    ({ ...createLifecycle(number, 'requester', 'Feature', baseSha), phase, quiescent: true });
+  const active = { ...createLifecycle(3, 'requester', 'Feature', baseSha), phase: 'awaiting_approval' };
+  const fixture = controllerProcessFixture({ 1: finished(1, 'merged'), 2: finished(2, 'cancelled'), 3: active });
+  try {
+    for (let scan = 0; scan < 3; scan += 1) {
+      const result = fixture.execute();
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.stdout.trim().split('\n'), [1, 2, 3].map(number => `Reconciled issue #${number}`));
+    }
+    const saved = fixture.read();
+    assert.deepEqual(saved.requests.filter((request: string) => /\/issues\/[12]\b/.test(request)), [
+      'GET /repos/owner/repo/contents/issues/1.json', 'GET /repos/owner/repo/contents/issues/2.json',
+      'GET /repos/owner/repo/contents/issues/1.json', 'GET /repos/owner/repo/contents/issues/2.json',
+      'GET /repos/owner/repo/contents/issues/1.json', 'GET /repos/owner/repo/contents/issues/2.json',
+    ]);
+    // The closed issue cancels the active record; the next scan marks it quiescent, and the third reads only its state.
+    assert.deepEqual(saved.writes, [
+      'PUT /repos/owner/repo/contents/issues/3.json', 'POST /repos/owner/repo/issues/3/comments',
+      'PUT /repos/owner/repo/contents/issues/3.json',
+    ]);
+    assert.deepEqual(saved.states['3'], { ...active, phase: 'cancelled', resumePhase: 'awaiting_approval', quiescent: true });
+    assert.equal(saved.requests.filter((request: string) => request === 'GET /repos/owner/repo/issues/3').length, 2);
+  } finally { fixture.dispose(); }
 });
 
 test('controller entry point ignores PR events before loading or migrating state', () => {
@@ -1763,6 +1811,108 @@ test('closing the feature PR persists cancellation without marking tasks complet
   assert.equal(platform.stored!.state.phase, 'cancelled');
   assert.equal(platform.closedTasks, 0);
   assert.match(platform.outputs.get('status')!, /cancelled/);
+});
+
+test('finished lifecycles become quiescent, and later scans, relabels, and receipts read only state', async () => {
+  for (const phase of ['merged', 'cancelled'] as const) {
+    const { platform, controller } = await planned();
+    platform.patch(state => { state.phase = phase; });
+    const version = Number(platform.version);
+    const dispatched = platform.dispatched.length;
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.equal(state.quiescent, true);
+    assert.equal(Number(platform.version), version + 1);
+    assert.match(platform.outputs.get('status')!, new RegExp(`State: \\*\\*${phase}\\*\\*`));
+    const calls = { ...platform.calls };
+    platform.input.labeled = false;
+    await controller.tick(123);
+    platform.input.labeled = true;
+    await controller.tick(123, intake(platform));
+    assert.deepEqual(platform.calls, calls);
+    assert.deepEqual(platform.stored!.state, state);
+    assert.equal(Number(platform.version), version + 1);
+    assert.equal(platform.dispatched.length, dispatched);
+  }
+});
+
+test('a finished lifecycle stays in the full scan until its pending costs settle', async () => {
+  const { platform } = await coding();
+  const job = platform.stored!.state.job!;
+  platform.reply('/sdlc cancel');
+  await new Controller(platform, policy).tick(123);
+  platform.patch(state => { state.phase = 'merged'; state.prNumber = 126; });
+  platform.runs.set(job.id, { id: 40, status: 'completed', conclusion: 'cancelled',
+    url: 'https://github.com/owner/repo/actions/runs/40' });
+  platform.costFailure = Object.assign(new Error('Telemetry service unavailable'), { status: 503 });
+  const charged = platform.charged.length;
+  for (let scan = 0; scan < 2; scan += 1) {
+    const issueReads = platform.calls.issue;
+    await new Controller(platform, policy).tick(123);
+    assert.equal(platform.calls.issue, issueReads + 1);
+    assert.equal(platform.stored!.state.pendingCosts?.[0]?.job.id, job.id);
+    assert.equal(platform.stored!.state.quiescent, undefined);
+  }
+  platform.costFailure = undefined;
+  await new Controller(platform, policy).tick(123);
+  assert.equal(platform.stored!.state.pendingCosts, undefined);
+  assert.equal(platform.stored!.state.quiescent, true);
+  assert.match(platform.outputs.get('status')!, /State: \*\*merged\*\*/);
+  assert.equal(platform.charged.length, charged + 3);
+  const calls = { ...platform.calls };
+  await new Controller(platform, policy).tick(123);
+  assert.deepEqual(platform.calls, calls);
+});
+
+test('a cancelled lifecycle with a feature PR keeps checking it, and a later merge closes tasks before quiescence', async () => {
+  const { platform, controller } = await planned();
+  platform.patch(state => { state.phase = 'pr_open'; state.prNumber = 126; });
+  platform.disposition = 'closed';
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  for (let scan = 0; scan < 2; scan += 1) {
+    const calls = { ...platform.calls };
+    await controller.tick(123);
+    assert.equal(platform.calls.issue, calls.issue + 1);
+    assert.equal(platform.calls.pullRequest, calls.pullRequest + 1);
+    assert.equal(platform.stored!.state.quiescent, undefined);
+  }
+  platform.disposition = 'merged';
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'merged');
+  assert.equal(platform.closedTasks, 1);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.quiescent, true);
+  const calls = { ...platform.calls };
+  await controller.tick(123);
+  assert.deepEqual(platform.calls, calls);
+  assert.equal(platform.closedTasks, 1);
+});
+
+test('a failed final status or quiescent write leaves the record in the full scan for a retry', async () => {
+  const { platform, controller } = await planned();
+  platform.patch(state => { state.phase = 'merged'; });
+  const version = platform.version;
+  const unavailable = Object.assign(new Error('Comment service unavailable'), { status: 503 });
+  platform.commentFailure = unavailable;
+  await assert.rejects(controller.tick(123), error => error === unavailable);
+  assert.equal(platform.version, version);
+  assert.equal(platform.stored!.state.quiescent, undefined);
+  platform.commentFailure = undefined;
+  const conflict = new Error('State write conflict');
+  platform.saveFailure = conflict;
+  await assert.rejects(controller.tick(123), error => error === conflict);
+  assert.match(platform.outputs.get('status')!, /State: \*\*merged\*\*/);
+  assert.equal(platform.stored!.state.quiescent, undefined);
+  platform.saveFailure = undefined;
+  const issueReads = platform.calls.issue;
+  await controller.tick(123);
+  assert.equal(platform.calls.issue, issueReads + 1);
+  assert.equal(platform.stored!.state.quiescent, true);
+  assert.equal(Number(platform.version), Number(version) + 1);
+  const calls = { ...platform.calls };
+  await controller.tick(123);
+  assert.deepEqual(platform.calls, calls);
 });
 
 test('lost dispatches reuse their job identity and stop after bounded attempts', async () => {
