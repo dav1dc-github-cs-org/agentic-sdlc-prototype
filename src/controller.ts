@@ -2,8 +2,8 @@ import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domai
 import { reportSchema, type Change, type Cost, type Intake, type Policy, type Report } from './contracts.ts';
 import { validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
-import { activateVendorRepair, beginAmendment, decideAmendment, enterPreflight, previousPlanVersion, resolveTaskRecoveries, retainCompletedTasks, routeRecovery,
-  validateMaintenance, validateRequirementCoverage } from './recovery.ts';
+import { activateVendorRepair, beginAmendment, decideAmendment, describeAmendment, describeRetention, enterPreflight, previousPlanVersion,
+  recordRevision, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, validateMaintenance, validateRequirementCoverage } from './recovery.ts';
 import {
   acceptDelegatedDecision, adoptControlRevision, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
   nextPublicationPhase, nextTask, observeCost, recordChange,
@@ -253,11 +253,14 @@ export class Controller {
           state.controlSha = controlRevision(baseline);
           state.headSha = baseline.sha;
           state.baseBranch = baseline.branch;
-          state.branch = `agentic/epic-${number}-v${previousPlanVersion(state) + 1}`;
+          const version = previousPlanVersion(state) + 1;
+          state.branch = `agentic/epic-${number}-v${version}`;
           state.tasks = [];
           state.tasksLinked = undefined;
           state.evidence = [];
           state.feedback = command.feedback.slice(0, 24000);
+          state.revisions = recordRevision(state.revisions, { version, feedback: state.feedback, actor: comment.actor,
+            commentId: comment.id, at: comment.createdAt });
           state.error = undefined;
           state.phase = 'researching';
           state.resumePhase = undefined;
@@ -867,6 +870,7 @@ export class Controller {
     if (state.phase === 'awaiting_amendment' && amendment?.plan) {
       await this.platform.comment(state.issueNumber, `amendment:${amendment.version}`,
         `## Proposed amendment v${amendment.version}\n\n${amendment.plan.body}${permissionText(amendment.plan)}\n\n` +
+        `${describeAmendment(amendment)}\n\n` +
         `Retained source: \`${amendment.sourceSha}\`. New baseline: \`${amendment.targetSha}\`. ` +
         `Trusted revision: \`${amendment.controlSha}\`. Plan hash: \`${amendment.plan.hash}\`.\n\n` +
         'Existing gate evidence will not be reused. Integration and current-commit validation remain mandatory.\n\n' +
@@ -882,7 +886,8 @@ export class Controller {
       `## Agentic SDLC\n\nState: **${state.phase}**\n\n` +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
       `Jobs: ${state.sequence}/${this.policy.maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +
-      (state.retention && state.retention.version === state.plan?.version ? `${this.retention(state.retention)}\n\n` : '') +
+      (state.retention && state.retention.version === state.plan?.version
+        ? `Amendment v${state.retention.version} kept ${describeRetention(state.retention.kept, state.retention.dropped)}\n\n` : '') +
       `${this.spend(state)}\n\n` +
       (state.job ? `Active job: \`${state.job.id}\` (${state.job.stage}).\n\n` : '') +
       (state.preflight ? `Preflight: ${state.preflight.kind}, source \`${state.preflight.sourceSha}\`. Not final candidate evidence.\n\n` : '') +
@@ -909,13 +914,6 @@ export class Controller {
     if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
     commands.push('`/sdlc revise <feedback>`', '`/sdlc cancel`');
     return `Controls: ${commands.join(', ')}.`;
-  }
-
-  private retention(retention: NonNullable<Lifecycle['retention']>): string {
-    const total = retention.kept.length + retention.dropped.length;
-    return `Amendment v${retention.version} kept ${retention.kept.length} of ${total} completed tasks` +
-      (retention.kept.length ? `: ${retention.kept.map(id => `\`${id}\``).join(', ')}.` : '.') +
-      (retention.dropped.length ? ` Not kept: ${retention.dropped.map(item => `\`${item.id}\` (${item.reasons.join('; ')})`).join(', ')}.` : '');
   }
 
   private request(issue: Issue): string { return this.requestText(issue.title, issue.body); }

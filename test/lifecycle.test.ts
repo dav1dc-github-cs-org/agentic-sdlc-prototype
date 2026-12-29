@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { approvePlan, makePlan } from '../src/domain.ts';
-import { lifecycleSchema, policySchema, type Cost } from '../src/contracts.ts';
-import { beginAmendment, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask, validateRequirementCoverage } from '../src/recovery.ts';
+import { lifecycleSchema, policySchema, type Cost, type PlanPolicy } from '../src/contracts.ts';
+import { beginAmendment, describeAmendment, recordRevision, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask,
+  validateRequirementCoverage } from '../src/recovery.ts';
 import {
   acceptDelegatedDecision, activeDecisions, assertCurrentResult, assertPublishable, createLifecycle, deferCost, executionHash, forgetCost, formatObservedModels, nextTask, observeCost, recordChange, recordSpend,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Task,
@@ -311,6 +312,77 @@ test('amendments keep each exact completed copy whose own requirements keep thei
   state.retention = { version: 1, kept: [], dropped: [{ id: 'api', reasons: ['different title'] }] };
   retainCompletedTasks(state, copies);
   assert.equal(state.retention, undefined);
+});
+
+test('amendment proposals show each requirement and policy change and preview which exact copies keep their work', () => {
+  const permissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+  const describe = (before?: PlanPolicy, after?: PlanPolicy, bound: Record<string, string[]> = {}, completed = true) => {
+    const state = approvedState();
+    state.plan = makePlan('Original plan', 0, before);
+    state.approval!.planHash = state.plan.hash;
+    state.tasks = state.tasks.map(task => ({ ...task, completed, ...(bound[task.id] ? { requirementIds: bound[task.id]! } : {}) }));
+    beginAmendment(state, { branch: 'main', sha: baseSha }, state.request, 'Amend the plan', true, false);
+    state.amendment!.plan = makePlan('Amended plan', 1, after);
+    return describeAmendment(state.amendment!);
+  };
+
+  assert.equal(describe(), '### Changes from approved plan v1\n\nNeither plan has structured requirements.\n\n' +
+    'No other plan policy changes.\n\nIf decomposition copies each completed task unchanged, the controller keeps 0 of 2 completed ' +
+    'tasks. Not kept: `api` (no structured requirements to compare), `model` (no structured requirements to compare). ' +
+    'Decomposition after integration decides, and the issue status then shows the result.');
+  const requirements = [{ id: 'REQ-001', text: 'The model works' }, { id: 'REQ-002', text: 'The API works' }];
+  const bound = { api: ['REQ-002'], model: ['REQ-001'] };
+  assert.equal(describe({ ...permissions, requirements }, { ...permissions, requirements }, bound),
+    '### Changes from approved plan v1\n\nNo requirement changes.\n\nNo other plan policy changes.\n\nIf decomposition copies each ' +
+    'completed task unchanged, the controller keeps 2 of 2 completed tasks: `api`, `model`. Decomposition after integration ' +
+    'decides, and the issue status then shows the result.');
+  assert.match(describe({ ...permissions, requirements }, { ...permissions, requirements }, bound, false),
+    /No other plan policy changes\.\n\nNo task is complete, so each task runs after integration\.$/);
+
+  // Each list is sorted by ID, a scalar shows both values, and a list field shows only its name.
+  const changed = describe({ ...permissions, requirements: [...requirements, { id: 'REQ-003', text: 'Removed' }] },
+    { ...permissions, allowTaskSplits: true, vendorSecurityPatches: ['GHSA-aaaa-bbbb-cccc'],
+      requirements: [{ id: 'REQ-004', text: 'Added' }, { id: 'REQ-001', text: 'The model\n+REQ-009: forged\tvalidates' },
+        requirements[1]!] }, bound);
+  assert.match(changed, /\n\nRequirement changes: added REQ-004; removed REQ-003; changed REQ-001\.\n\n```diff\n-REQ-001: The model works\n/);
+  assert.match(changed, /\n\+REQ-001: The model \+REQ-009: forged validates\n-REQ-003: Removed\n\+REQ-004: Added\n```\n\n/);
+  assert.doesNotMatch(changed, /REQ-002|^\+REQ-009/m);
+  assert.match(changed, /\n\nChanged plan policy fields: `allowTaskSplits` \(false to true\), `vendorSecurityPatches`\. The permissions above show the proposed values\.\n\n/);
+  assert.match(changed, /keeps 0 of 2 completed tasks\. Not kept: `api` \(dependency model is not complete\), `model` \(requirements changed: REQ-001\)\./);
+  assert.match(describe(undefined, permissions), /Changed plan policy fields: `allowTaskSplits` \(absent to false\), `dependencies`, `vendorSecurityPatches`\./);
+  assert.match(describe(undefined, { ...permissions, requirements }, bound), /\n\nRequirement changes: added REQ-001, REQ-002\.\n\n```diff\n\+REQ-001: The model works\n\+REQ-002: The API works\n```\n\n[^\n]*\n\nIf decomposition copies each completed task unchanged, the controller keeps 0 of 2 completed tasks\. Not kept: `api` \(no structured requirements to compare\), `model` \(no structured requirements to compare\)\./);
+
+  // The diff shows a sorted prefix within its budget, and its fence is longer than any backtick run in the text.
+  const long = (id: string, text: string) => ({ id, text: text.repeat(1000) });
+  const capped = describe({ ...permissions, requirements: [long('REQ-001', 'a'), long('REQ-002', 'b'), long('REQ-003', 'c'),
+    long('REQ-004', 'd'), { id: 'REQ-005', text: 'Old' }] }, { ...permissions, requirements: [long('REQ-001', 'e'),
+    long('REQ-002', 'f'), long('REQ-003', 'g'), long('REQ-004', 'h'), { id: 'REQ-005', text: 'New' }] });
+  assert.match(capped, /\n\nRequirement changes: changed REQ-001, REQ-002, REQ-003, REQ-004, REQ-005\.\n\n/);
+  assert.match(capped, /\n\+REQ-003: g{1000}\n```\n\n2 more changed requirements are not shown\.\n\n/);
+  assert.doesNotMatch(capped, /REQ-004:|REQ-005:/);
+  assert.ok(capped.length < 9000);
+  const fenced = describe({ ...permissions, requirements: [{ id: 'REQ-001', text: 'Use ````code```` here' }] },
+    { ...permissions, requirements: [{ id: 'REQ-001', text: 'Use `code` here' }] });
+  assert.match(fenced, /\n`````diff\n-REQ-001: Use ````code```` here\n\+REQ-001: Use `code` here\n`````\n\n/);
+});
+
+test('revision history keeps the newest accepted feedback within its count and size budgets', () => {
+  const revision = (version: number, feedback = `Feedback ${version}`) => ({ version, feedback, actor: 'requester', commentId: version, at });
+  const first = [revision(2)];
+  let history = recordRevision(first, revision(3));
+  assert.deepEqual(first, [revision(2)]);
+  for (let version = 4; version <= 22; version += 1) history = recordRevision(history, revision(version));
+  assert.deepEqual(history.map(item => item.version), Array.from({ length: 20 }, (_, index) => index + 3));
+  history = recordRevision(undefined, revision(2, 'a'.repeat(12000)));
+  history = recordRevision(history, revision(3, 'b'.repeat(12000)));
+  assert.deepEqual(history.map(item => item.version), [2, 3]);
+  history = recordRevision(history, revision(4));
+  assert.deepEqual(history.map(item => item.version), [3, 4]);
+  history = recordRevision(history, revision(5, 'c'.repeat(24000)));
+  assert.deepEqual(history.map(item => item.version), [5]);
+  const state = approvedState();
+  state.revisions = history;
+  assert.deepEqual(lifecycleSchema.parse(JSON.parse(JSON.stringify(state))).revisions, history);
 });
 
 test('deferred costs preserve original job identity across interruption and serialization', () => {

@@ -87,6 +87,9 @@ export interface Evidence {
 
 export interface TargetRef { id: number; repository: string }
 
+// An accepted `/sdlc revise` feedback and the plan version that it requested.
+export interface Revision { version: number; feedback: string; actor: string; commentId: number; at: string }
+
 export interface Lifecycle {
   schemaVersion: 2;
   issueNumber: number;
@@ -122,6 +125,7 @@ export interface Lifecycle {
   amendmentHistory?: AmendmentDecision[];
   // Which completed tasks the decomposition after an integrated amendment kept, and why it kept no other one; display only.
   retention?: { version: number; kept: string[]; dropped: { id: string; reasons: string[] }[] };
+  revisions?: Revision[];
   decisionHistory?: DelegatedDecisionRecord[];
   decisionRecovery?: boolean;
   planVersion?: number;

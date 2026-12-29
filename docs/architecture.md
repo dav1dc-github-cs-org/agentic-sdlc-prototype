@@ -316,7 +316,7 @@ sequenceDiagram
     alt Human requests a different approach
     ApHuman->>ApIssue: New /sdlc revise feedback comment
     ApIssue-)ApControl: New comment event
-    ApControl->>ApState: Retain unsettled cost identity, clear approval and active job, snapshot scope
+    ApControl->>ApState: Retain unsettled cost identity and revision feedback, clear approval and active job, snapshot scope
       opt Superseded worker is still running
     ApControl-)ApWorker: Request cancellation without accepting old results
       end
@@ -344,14 +344,14 @@ sequenceDiagram
     end
     opt Scoped amendment of an already approved plan
     ApControl->>ApState: Retain source and tasks and snapshot new scope and baseline
-    ApControl-)ApWorker: Propose exact amendment without approving it
+    ApControl-)ApWorker: Propose exact amendment from approved plan and revision history without approving it
     ApWorker-->>ApControl: Versioned plan and structured permissions
     ApControl->>ApState: Persist amendment proposal and required approver
       opt Amendment declares dependency artifacts
     ApControl-)ApChecks: Preflight the declared bytes against the nominated baseline
     ApChecks-->>ApControl: Pass or route the failed preflight through recovery
       end
-    ApControl->>ApIssue: Request exact amendment approval and required approver
+    ApControl->>ApIssue: Request exact approval with requirement diff, retention preview and required approver
     ApHuman->>ApIssue: New approve-amendment or reject-amendment vN command
     ApIssue-)ApControl: New comment event
     ApControl->>ApControl: Verify version, plan integrity and required human authority
@@ -388,8 +388,9 @@ from a later schedule or manual reconciliation. If the issue changes after that
 event, the event snapshot remains authoritative and execution blocks before a
 worker is dispatched. A revision snapshots the current issue and default branch, invalidates the
 active job, clears approval and evidence, retires existing tasks as not planned,
-and chooses a new versioned feature branch. Older branches and unsettled cost
-identities are retained; accounting uses their original commit and plan bindings.
+records its feedback in the revision history, and chooses a new versioned
+feature branch. Older branches and unsettled cost identities are retained;
+accounting uses their original commit and plan bindings.
 An edited issue requires a full revision, or a scoped amendment when a plan is
 already approved, before execution can continue. The same choices apply to
 protected-path default-branch movement. A trusted-baseline amendment needs a
@@ -968,6 +969,11 @@ flowchart TD
   current default-branch head still matches the trusted revision. Human commands
   bind exact source, baseline, request,
   plan and workflow. Stale proposals can be replaced with higher versions.
+  Research treats the approved plan and the recorded `/sdlc revise` feedback as
+  newer than the issue text. The proposal comment shows the requirement diff
+  against the approved plan, the other changed policy fields, and a retention
+  preview for exact copies; it is display only and the plan hash stays the
+  approval binding.
   Three-way integration preserves disjoint work; actual overlapping application
   files need exact maintainer-approved blob-bound resolutions. Protected files
   and baseline tests are outside the resolution path. All final gates rerun.
@@ -1116,6 +1122,7 @@ flowchart LR
 | Recovery | Verified blocker, stage/task/step fingerprint, bounded attempts, optional unaccepted draft or maintainer proposal |
 | Amendment | Retained source and tasks, nominated baseline, exact proposed permissions, required human decision |
 | Retention | Completed tasks that the decomposition after an integrated amendment kept, and the reasons for each other one; display only |
+| Revision history | Feedback, requested plan version, actor, and comment of each accepted full revision; research context, not authority |
 | Dependency patch | Original and patched hashes bound to the current approved plan and accepted publication |
 | Pending cost | Original job identity, fixed expiry, and optional observed measurements; not execution authority |
 | Usage history | Settled job/persona attribution, observed model/token metadata, and any recorded accepted-result commit; not gate evidence |
@@ -1181,6 +1188,13 @@ after an integrated amendment kept, and why it kept no other one. The status
 shows it only for the plan version that it was made for, and `/sdlc revise`
 removes it. It grants nothing: task completion stays in `tasks`. Version-1
 records cannot carry it, and older strict readers reject it.
+
+Optional `revisions` keeps the newest accepted `/sdlc revise` feedback, at most
+20 entries and 24,000 feedback characters, each with its requested plan version,
+actor, comment ID, and time. Research reads it so that an amendment keeps
+revision decisions; it grants nothing, and approval still binds the plan hash.
+A later revision appends to it. Version-1 records cannot carry it, records
+without it load unchanged, and older strict readers reject it.
 
 The storage adapter returns a transient `needsMigration` flag alongside the
 original file SHA. Only the controller saves the upgrade, before any command,
@@ -1448,6 +1462,8 @@ a gate; being near the cap alone must not invalidate a completed review.
 | Approved execution steps per split task | 2 to 12; original acceptance criteria retained |
 | Automatic attempts per recovery fingerprint | 2; coding repairs also consume the shared repair budget; a check stage reruns an identical input once |
 | Recovery records and amendment decisions | Up to 40 of each |
+| Revision history | Newest 20 accepted revisions within 24,000 feedback characters |
+| Requirement diff in an amendment comment | 8,000 characters; a note counts the changes not shown |
 | Retained draft or maintenance proposal changes | Up to 300,000 serialized bytes each |
 | Recovery transition and persisted state size | 900,000-byte transition check; 1,000,000-byte write limit |
 | Deferred cost collection window | 90 minutes from first deferral |

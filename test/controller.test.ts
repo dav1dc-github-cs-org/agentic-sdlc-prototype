@@ -521,6 +521,66 @@ test('the status shows which completed tasks an integrated amendment kept and wh
   assert.doesNotMatch(platform.outputs.get('status')!, /completed tasks/);
 });
 
+test('amendment proposals show the requirement diff and retention preview, and research keeps revision feedback', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, policy);
+  await controller.tick(123, intake(platform));
+  const permissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+  const requirements = [{ id: 'REQ-001', text: 'The CLI prints a summary' }, { id: 'REQ-002', text: 'The CLI accepts a --quiet flag' },
+    { id: 'REQ-003', text: 'The CLI writes a log file' }];
+  platform.finish({ plan: 'Implement the CLI.', planPolicy: { ...permissions,
+    requirements: [requirements[0]!, { id: 'REQ-002', text: 'The CLI is silent' }, requirements[2]!] } });
+  await controller.tick(123);
+  platform.reply('/sdlc revise Use an explicit --quiet flag instead of silent output.');
+  await controller.tick(123);
+  const revision = { version: 2, feedback: 'Use an explicit --quiet flag instead of silent output.', actor: 'requester', commentId: 1,
+    at: '2026-09-08T12:00:00Z' };
+  assert.deepEqual(platform.stored!.state.revisions, [revision]);
+  assert.equal(platform.stored!.state.branch, 'agentic/epic-123-v2');
+  platform.finish({ plan: 'Implement the CLI with a quiet flag.', planPolicy: { ...permissions, requirements } });
+  await controller.tick(123);
+  platform.reply('/sdlc approve v2');
+  await controller.tick(123);
+  platform.finish({ tasks: [
+    { id: 'first', title: 'Summary', description: 'Print the summary', acceptance: ['Works'], dependsOn: [], requirementIds: ['REQ-001'] },
+    { id: 'second', title: 'Flag and log', description: 'Add the flag and the log', acceptance: ['Works'], dependsOn: [],
+      requirementIds: ['REQ-002', 'REQ-003'] }] });
+  await controller.tick(123);
+  platform.finish({ changes: [{ path: 'src/feature/summary.ts', content: 'implemented' }] });
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.tasks.map(task => task.completed), [true, false]);
+
+  platform.reply('/sdlc amend Print the summary as JSON, drop the log file, and add a --verbose flag.');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.job!.purpose, 'amendment');
+  assert.deepEqual(platform.stored!.state.revisions, [revision]);
+  platform.finish({ plan: 'Implement the CLI with JSON output.', planPolicy: { ...permissions, allowTaskSplits: true, requirements: [
+    { id: 'REQ-001', text: 'The CLI prints a JSON summary' }, requirements[1]!, { id: 'REQ-004', text: 'The CLI accepts a --verbose flag' }] } });
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_amendment');
+  const proposal = platform.outputs.get('amendment:3')!;
+  assert.ok(proposal.includes('\n```\n\n### Changes from approved plan v2\n\n' +
+    'Requirement changes: added REQ-004; removed REQ-003; changed REQ-001.\n\n```diff\n' +
+    '-REQ-001: The CLI prints a summary\n+REQ-001: The CLI prints a JSON summary\n-REQ-003: The CLI writes a log file\n' +
+    '+REQ-004: The CLI accepts a --verbose flag\n```\n\n' +
+    'Changed plan policy fields: `allowTaskSplits` (false to true). The permissions above show the proposed values.\n\n' +
+    'If decomposition copies each completed task unchanged, the controller keeps 0 of 1 completed tasks. ' +
+    'Not kept: `first` (requirements changed: REQ-001). Decomposition after integration decides, and the issue status then shows ' +
+    'the result.\n\nRetained source: '), proposal);
+
+  // A proposal that keeps the approved plan says so, and keeps the completed task with its work.
+  platform.reply('/sdlc reject-amendment v3');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  platform.reply('/sdlc amend Keep the approved plan on the new baseline.');
+  await controller.tick(123);
+  platform.finish({ plan: 'Implement the CLI with a quiet flag.', planPolicy: { ...permissions, requirements } });
+  await controller.tick(123);
+  assert.match(platform.outputs.get('amendment:4')!, /### Changes from approved plan v2\n\nNo requirement changes\.\n\n/);
+  assert.match(platform.outputs.get('amendment:4')!, /\n\nNo other plan policy changes\.\n\nIf decomposition copies each completed task unchanged, the controller keeps 1 of 1 completed tasks: `first`\. Decomposition/);
+  assert.deepEqual(platform.stored!.state.revisions, [revision]);
+});
+
 test('amendment approvals reject a moved baseline and explicit rejection preserves the implementation', async () => {
   const { platform, controller } = await coding();
   platform.reply('/sdlc amend Retain the feature with a narrower dependency policy.');

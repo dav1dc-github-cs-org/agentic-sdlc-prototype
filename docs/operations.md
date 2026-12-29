@@ -999,6 +999,14 @@ backfilled for earlier amendments. It is display only and grants no completion.
 Older strict readers reject it, so drain older runs before deployment and
 retain the field in any rollback.
 
+Revision history adds optional `revisions` to version 2: the feedback of each
+accepted `/sdlc revise`, with the plan version that it requested, the actor, the
+comment ID, and the time. Records without it load unchanged. Earlier revisions
+are not backfilled, so an amendment of such a lifecycle has only the previous
+approved plan and its own feedback. Older strict readers, including workers of
+the older revision, reject it, so drain older runs before deployment and retain
+the field in any rollback.
+
 For an existing installation:
 
 1. Set `SDLC_ENABLED=false`. Wait for running controller and worker jobs to
@@ -1168,6 +1176,34 @@ The controller retains the source commit and task history, snapshots the target
 default-branch commit and issue text, and asks Research for a versioned amendment.
 Research cannot approve it. The displayed plan includes structured requirements,
 repair permissions, dependency declarations, and a hash covering all of them.
+
+Below the plan, the amendment comment has a section "Changes from approved plan
+vN". It lists the added, removed, and changed requirement IDs and shows a diff of
+their text, one line for each requirement, in ID order. The diff is limited to
+8000 characters: a note gives the number of changes that it does not show, and
+the JSON block above has every requirement. The section names each other
+plan-policy field that changed, with the old and new values of a scalar field
+such as `allowTaskSplits`. It ends with a preview of the completed tasks that
+the controller keeps if decomposition copies each completed task unchanged, and
+the reason for each other one. Decomposition after integration decides, so the
+result in the issue status can differ. The section is display only; approval
+still binds the plan hash.
+
+Research gets the amendment request, the previous approved plan, and
+`state.revisions`, the feedback of each accepted `/sdlc revise`. The issue text
+in the request does not include the decisions of those revisions, so the
+previous approved plan takes precedence over it. Research changes only the
+requirements that the amendment feedback names, and its summary lists each
+changed requirement ID.
+Before you approve, compare the requirement changes with the amendment feedback.
+If the proposal changes a requirement that the feedback does not name, for
+example when a revision decision goes back to the issue text, reject it and
+amend again with more specific feedback. `state.revisions` keeps the newest
+accepted revisions, at most 20 and at most 24000 characters of feedback in
+total, each with the plan version that it requested, the actor, the comment ID,
+and the time. A later `/sdlc revise` adds to it and does not clear it. Amendment
+feedback is not added: the approved amendment plan carries its decisions into
+the next amendment.
 
 Approve with `/sdlc approve-amendment vN`, or reject with
 `/sdlc reject-amendment vN`. The requester or a writer may decide ordinary scope

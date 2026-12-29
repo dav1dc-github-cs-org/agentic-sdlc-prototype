@@ -71,7 +71,9 @@ merges; the controller's issue status comment records implementation progress.
 A full revision starts over from the current default branch. A scoped amendment
 instead retains implemented source, integrates an explicitly approved baseline,
 and retains the completion of each task that decomposition copies unchanged and
-whose own requirements keep their text. The issue status lists the kept tasks
+whose own requirements keep their text. Its proposal comment shows each
+requirement change against the approved plan and previews which completed tasks
+keep their work. The issue status lists the kept tasks
 and why each other completed task runs again. Both paths invalidate old gate
 evidence and retain cost history.
 

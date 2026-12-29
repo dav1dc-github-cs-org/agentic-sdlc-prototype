@@ -59,6 +59,15 @@ test('state and worker contracts reject unexpected authority fields', () => {
   for (const invalid of [{ ...retention, dropped: [{ id: 'second', reasons: [] }] }, { ...retention, kept: ['First'] },
     { ...retention, version: 0 }, { ...retention, dropped: [{ id: 'second', reasons: ['x'.repeat(301)] }] },
     { ...retention, approved: true }]) assert.throws(() => lifecycleSchema.parse({ ...state, retention: invalid }));
+  const revision = { version: 2, feedback: 'Keep the CLI flag', actor: 'requester', commentId: 7, at: '2026-09-08T12:00:00Z' };
+  const revised = { ...state, revisions: [revision, { ...revision, version: 3, feedback: 'x'.repeat(23983), commentId: 8 }] };
+  assert.deepEqual(lifecycleSchema.parse(revised), revised);
+  assert.throws(() => lifecycleSchema.parse({ ...revised, revisions: [...revised.revisions, { ...revision, version: 4, feedback: 'y' }] }),
+    /Revision history exceeds its size budget/);
+  for (const invalid of [Array.from({ length: 21 }, (_, index) => ({ ...revision, version: index + 2 })), [{ ...revision, feedback: ' ' }],
+    [{ ...revision, at: 'yesterday' }], [{ ...revision, approved: true }]]) {
+    assert.throws(() => lifecycleSchema.parse({ ...state, revisions: invalid }));
+  }
 });
 
 test('structured recovery blockers preserve diagnostics without granting authority', () => {
@@ -175,6 +184,7 @@ test('migration rejects malformed costs, unknown versions, and unexpected author
     { ...legacy, quiescent: true },
     { ...legacy, baselineCoverage: { lines: 97.5, branches: 90, baseSha: state.baseSha, controlSha: state.controlSha } },
     { ...legacy, retention: { version: 1, kept: [], dropped: [] } },
+    { ...legacy, revisions: [{ version: 2, feedback: 'Keep the CLI flag', actor: 'requester', commentId: 7, at: '2026-09-08T12:00:00Z' }] },
     { ...state, quiescent: false },
   ]) assert.throws(() => migrateLifecycle(input));
   assert.throws(() => lifecycleSchema.parse(legacy));
