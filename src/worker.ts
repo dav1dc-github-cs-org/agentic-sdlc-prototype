@@ -4,7 +4,7 @@ import { appendFileSync, closeSync, constants, fstatSync, ftruncateSync, mkdirSy
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { assessChanges, describeCapabilities, validateChanges, type Capabilities } from './changes.ts';
+import { assessChanges, describeCapabilities, isRepairableSourcePath, validateChanges, type Capabilities } from './changes.ts';
 import { blockerSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Change, type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
 import { GitHub } from './github.ts';
@@ -220,19 +220,31 @@ function checks(): void {
   if (stage === 'integrate' && !failed.length && !/^[a-f0-9]{64}$/.test(integrationHash ?? '')) {
     failed.push(target && results.source?.outputs?.blocker ? 'integration' : 'integration_receipt');
   }
-  const encoded = failed.includes('codeql') ? results.codeql?.outputs?.diagnostics : undefined;
+  // The tests job runs candidate code, which can write that job's outputs; only an ordinary failure may report through them.
+  const reporter = failed.includes('codeql') ? 'codeql' : stage === 'validate' && results.tests?.result === 'failure' ? 'tests' : undefined;
+  const encoded = reporter ? results[reporter]?.outputs?.diagnostics : undefined;
   let diagnostics = '';
   if (typeof encoded === 'string' && encoded.length <= 32_000) {
     try {
       const parsed = z.string().min(1).max(6000).safeParse(JSON.parse(encoded));
-      if (parsed.success) diagnostics = `\n\nCodeQL diagnostics (untrusted scanner data):\n${parsed.data}`;
+      if (parsed.success) diagnostics = `\n\n${reporter === 'codeql' ? 'CodeQL diagnostics (untrusted scanner data)' :
+        'Test diagnostics (untrusted check data)'}:\n${parsed.data}`;
     } catch { diagnostics = ''; }
   }
   let blocker;
-  const encodedBlocker = failed.includes('codeql') ? results.codeql?.outputs?.blocker :
+  const encodedBlocker = reporter ? results[reporter]?.outputs?.blocker :
     failed.includes('integration') ? results[integrationJob]?.outputs?.blocker : undefined;
   if (encodedBlocker && encodedBlocker.length <= 32000) {
     try { blocker = blockerSchema.parse(JSON.parse(encodedBlocker)); } catch { blocker = undefined; }
+  }
+  if (blocker && reporter === 'tests') {
+    const policy = resolvePolicy(JSON.parse(readFileSync(join(root, '.github/sdlc/policy.json'), 'utf8')));
+    const paths = [...blocker.paths, ...blocker.diagnostics.flatMap(item => item.path ? [item.path] : [])];
+    // A test result may request only a coding repair: never maintenance of protected files or immutable tests.
+    if (blocker.category !== 'candidate_defect' || blocker.scope !== 'repository' || !blocker.diagnostics.length ||
+        blocker.diagnostics.some(item => item.tool !== 'tests') || paths.some(path => !isRepairableSourcePath(path, policy))) {
+      blocker = undefined;
+    }
   }
   if (failed.length && !blocker) blocker = { category: 'incomplete_work' as const, scope: 'repository' as const, paths: [],
     constraint: 'Required deterministic checks have not completed successfully', diagnostics: failed.map(name => ({

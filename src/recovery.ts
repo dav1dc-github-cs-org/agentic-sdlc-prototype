@@ -1,4 +1,4 @@
-import { isProtectedPath, isTestPath, validateChanges } from './changes.ts';
+import { isProtectedPath, isSafePath, isTestPath, validateChanges } from './changes.ts';
 import type { Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
 import { approvePlan, digest, type Approval } from './domain.ts';
 import { assertApproved, nextTask, type Job, type Lifecycle, type Task } from './lifecycle.ts';
@@ -167,8 +167,7 @@ export function validateRequirementCoverage(tasks: Task[], state: Lifecycle): vo
 
 export function resolveBlocker(blocker: Blocker, policy: Policy, baselineTests: readonly string[]): Blocker {
   const paths = [...new Set([...blocker.paths, ...blocker.diagnostics.flatMap(item => item.path ? [item.path] : [])])].sort();
-  if (paths.some(path => !/^[a-zA-Z0-9_./-]+$/.test(path) || path.startsWith('/') ||
-      path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))) {
+  if (paths.some(path => !isSafePath(path))) {
     return { ...blocker, paths, category: 'unsafe_output', scope: 'repository' };
   }
   if (blocker.category === 'unsafe_output') return { ...blocker, paths, scope: 'repository' };
@@ -226,8 +225,12 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
   const actionKey = digest({ inputSha: job.inputSha, controlSha: job.controlSha, planHash: job.planHash,
     action: recovery.action, changes: report.changes });
   const automatic = ['retry', 'repair', 'continue', 'split'].includes(recovery.action);
+  // Deterministic checks give the same result for the same input, so neither a repair nor a check rerun may repeat one.
+  const deterministic = recovery.action === 'repair' ||
+    recovery.action === 'continue' && ['scan', 'validate', 'integrate'].includes(job.stage);
   if (automatic && (recovery.attempts >= policy.maxJobAttempts ||
-      recovery.action === 'repair' && (recovery.attemptedKeys.includes(actionKey) || state.repairs >= policy.maxRepairs))) {
+      deterministic && recovery.attemptedKeys.includes(actionKey) ||
+      recovery.action === 'repair' && state.repairs >= policy.maxRepairs)) {
     recovery.status = 'exhausted';
   } else if (automatic) {
     recovery.status = 'active';

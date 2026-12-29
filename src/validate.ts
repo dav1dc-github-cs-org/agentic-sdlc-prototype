@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, globSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { appendFileSync, globSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { isRepairableSourcePath } from './changes.ts';
 import { policySchema, type Blocker, type Policy } from './contracts.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -11,6 +12,9 @@ const coverageSchema = z.object({ total: z.object({
   lines: z.object({ pct: percentage }), branches: z.object({ pct: percentage }),
 }) });
 export type Coverage = z.infer<typeof coverageSchema>;
+type Diagnostic = Blocker['diagnostics'][number];
+type Metric = 'lines' | 'branches';
+export interface CoverageFailure { metric: Metric; message: string }
 
 export class ScannerFailure extends Error {
   readonly blocker: Blocker;
@@ -20,15 +24,25 @@ export class ScannerFailure extends Error {
   }
 }
 
-export function validateCoverage(baseline: unknown, candidate: unknown, policy: Policy): void {
+export function coverageFailures(baseline: unknown, candidate: unknown, policy: Policy): CoverageFailure[] {
   const before = coverageSchema.parse(baseline).total;
   const after = coverageSchema.parse(candidate).total;
-  for (const metric of ['lines', 'branches'] as const) {
-    if (after[metric].pct < policy.coverage[metric]) throw new Error(`${metric} coverage is below ${policy.coverage[metric]}%`);
-    if (before[metric].pct - after[metric].pct > policy.coverage.maxDrop + 0.001) {
-      throw new Error(`${metric} coverage regressed from ${before[metric].pct}% to ${after[metric].pct}%`);
+  return (['lines', 'branches'] as const).flatMap(metric => {
+    const [previous, current, minimum] = [before[metric].pct, after[metric].pct, policy.coverage[metric]];
+    if (current < minimum) {
+      return [{ metric, message: `${metric} coverage is ${current}%, below the minimum of ${minimum}% (baseline ${previous}%)` }];
     }
-  }
+    if (previous - current > policy.coverage.maxDrop + 0.001) {
+      return [{ metric, message: `${metric} coverage regressed from ${previous}% to ${current}% ` +
+        `(maximum drop ${policy.coverage.maxDrop} points)` }];
+    }
+    return [];
+  });
+}
+
+export function validateCoverage(baseline: unknown, candidate: unknown, policy: Policy): void {
+  const failure = coverageFailures(baseline, candidate, policy)[0];
+  if (failure) throw new Error(failure.message);
 }
 
 export function validateAudit(input: unknown): void {
@@ -102,13 +116,185 @@ export function validateSecrets(input: unknown): void {
   if (findings.length) throw new Error(`Secret scanning found ${findings.length} potential credentials`);
 }
 
-export function runTestSuite(directory: string, policy: Policy, reports: string): Coverage {
-  const files = globSync(policy.testPaths, { cwd: directory }).sort();
+const clean = (value: string, limit: number) => value.replace(/\s+/g, ' ').trim().slice(0, limit);
+const count = (value: number, noun: string) => `${value} ${noun}${value === 1 ? '' : 's'}`;
+
+// Runner output names absolute paths; a diagnostic keeps only a path inside the checked directory.
+function relativeTo(directory: string, path: string): string | undefined {
+  if (!isAbsolute(path)) return path.replaceAll('\\', '/');
+  const bases = new Set([resolve(directory)]);
+  try { bases.add(realpathSync(directory)); } catch { /* An unresolvable directory has no real path to compare. */ }
+  for (const base of bases) if (path.startsWith(`${base}${sep}`)) return path.slice(base.length + 1).split(sep).join('/');
+  return undefined;
+}
+
+function checkFailure(header: string, found: Diagnostic[], total: number, constraint: string, remedies: string[]): ScannerFailure {
+  const diagnostics = found.slice(0, 20);
+  const blocker = (): Blocker => ({ category: 'candidate_defect', scope: 'repository',
+    paths: [...new Set(diagnostics.flatMap(item => item.path ? [item.path] : []))].sort(), constraint, diagnostics, remedies });
+  // The check result discards an encoded blocker above 32,000 characters, so the list shrinks instead.
+  while (diagnostics.length > 1 && JSON.stringify(blocker()).length > 30_000) diagnostics.pop();
+  const omitted = total - diagnostics.length;
+  return new ScannerFailure(`${header}\n${diagnostics.map(item => item.message).join('\n')}` +
+    (omitted > 0 ? `\n${omitted} additional diagnostics omitted.` : ''), blocker());
+}
+
+function typecheckFailure(output: string, policy: Policy): ScannerFailure | undefined {
+  const errors = output.split(/\r?\n/).flatMap((line): { code: string; text: string; path?: string; line?: number; column?: string }[] => {
+    const located = /^(.+?)\((\d+),(\d+)\): error (TS\d+): (.*)$/.exec(line);
+    if (located) return [{ path: located[1]!.replaceAll('\\', '/'), line: Number(located[2]), column: located[3]!,
+      code: located[4]!, text: located[5]! }];
+    const global = /^error (TS\d+): (.*)$/.exec(line);
+    return global ? [{ code: global[1]!, text: global[2]! }] : [];
+  });
+  if (!errors.length) return undefined;
+  const diagnostics = errors.slice(0, 20).map((error): Diagnostic => ({ tool: 'tests', ruleId: `typecheck.${error.code}`,
+    ...(error.path && error.line && isRepairableSourcePath(error.path, policy) ? { path: error.path, line: error.line } : {}),
+    message: clean(`${error.code}${error.path ? ` at ${error.path}:${error.line}:${error.column}` : ''}: ${error.text}`, 1000) }));
+  return checkFailure(`Candidate typecheck failed with ${count(errors.length, 'error')}`, diagnostics, errors.length,
+    'The candidate must pass the TypeScript typecheck of its approved configuration',
+    ['Repair the reported type errors in the candidate source']);
+}
+
+const unquote = (value: string) => /^'(.*)'$/s.exec(value)?.[1]!.replaceAll("''", "'") ?? (value === '~' ? '' : value);
+const unescape = (value: string) => value.replace(/\\([\\#nrtbfv])/g, (_, character: string) => '\\#'.includes(character) ? character : ' ');
+
+function testFailure(tap: string, directory: string, policy: Policy): ScannerFailure | undefined {
+  const lines = tap.split(/\r?\n/);
+  const parents: string[] = [];
+  const diagnostics: Diagnostic[] = [];
+  let total = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const subtest = /^(\s*)# Subtest: (.*)$/.exec(lines[index]!);
+    if (subtest) {
+      parents.length = Math.floor(subtest[1]!.length / 4);
+      parents.push(unescape(subtest[2]!));
+      continue;
+    }
+    const heading = /^(\s*)not ok \d+ - (.*)$/.exec(lines[index]!);
+    if (!heading) continue;
+    const indent = `${heading[1]!}  `;
+    const fields = new Map<string, string>();
+    if (lines[index + 1] === `${indent}---`) {
+      let key = '';
+      // The cursor skips the whole block, so failure text that resembles TAP is never read as a result.
+      for (index += 2; index < lines.length && lines[index] !== `${indent}...`; index += 1) {
+        const line = lines[index]!;
+        const field = line.startsWith(indent) ? /^([A-Za-z]+): ?(.*)$/.exec(line.slice(indent.length)) : null;
+        if (field) fields.set(key = field[1]!, field[2]!);
+        else if (key && line.startsWith(`${indent}  `)) fields.set(key, `${fields.get(key)}\n${line.slice(indent.length + 2)}`);
+      }
+    }
+    // Node reports a parent of failed subtests, and a test cancelled with its parent, in addition to the cause.
+    if (/ # TODO\b/i.test(heading[2]!) ||
+        ['subtestsFailed', 'cancelledByParent'].includes(unquote(fields.get('failureType') ?? ''))) continue;
+    total += 1;
+    if (diagnostics.length >= 20) continue;
+    const name = [...parents.slice(0, Math.floor(heading[1]!.length / 4)), unescape(heading[2]!)].join(' > ');
+    let location = unquote(fields.get('location') ?? '');
+    if (location.startsWith('file:')) {
+      try { location = fileURLToPath(location); } catch { location = ''; }
+    }
+    const at = /^(.*):(\d+):(\d+)$/.exec(location);
+    const path = at ? relativeTo(directory, at[1]!) : undefined;
+    const [first = '', ...rest] = (fields.get('error') ?? '').split('\n');
+    const error = (/^[|>][-+]?$/.test(first.trim()) ? rest : [unquote(first), ...rest])
+      .map(line => line.trim()).filter(Boolean).slice(0, 3).join(' ') || 'no error message';
+    const exit = unquote(fields.get('exitCode') ?? '');
+    diagnostics.push({ tool: 'tests', ruleId: 'test.failure',
+      ...(at && path && isRepairableSourcePath(path, policy) ? { path, line: Number(at[2]) } : {}),
+      message: clean(`Test "${name}" failed${at && path ? ` at ${path}:${at[2]}:${at[3]}` : ''}` +
+        `${/^[1-9]\d*$/.test(exit) ? ` (exit code ${exit})` : ''}: ${error}`, 1000) });
+  }
+  if (!total) return undefined;
+  return checkFailure(`Candidate tests failed: ${count(total, 'failing test')}`, diagnostics, total,
+    'Every baseline and candidate test must pass', ['Repair the candidate so that the failing tests pass',
+      'Keep existing baseline tests unchanged']);
+}
+
+interface FileGaps { lines: number[]; branches: number[]; found: Record<Metric, number>; hit: Record<Metric, number> }
+
+function coverageGaps(file: string, directory: string): Map<string, FileGaps> {
+  const files = new Map<string, FileGaps>();
+  let content = '';
+  try { content = readFileSync(file, 'utf8'); } catch { return files; }
+  let current: FileGaps | undefined;
+  for (const line of content.split(/\r?\n/)) {
+    const source = /^SF:(.+)$/.exec(line);
+    if (source) {
+      const path = relativeTo(directory, source[1]!);
+      current = path === undefined ? undefined :
+        { lines: [], branches: [], found: { lines: 0, branches: 0 }, hit: { lines: 0, branches: 0 } };
+      if (path !== undefined) files.set(path, current!);
+      continue;
+    }
+    const entry = current && /^(DA|BRDA|LF|LH|BRF|BRH):(.*)$/.exec(line);
+    if (line === 'end_of_record') current = undefined;
+    if (!current || !entry) continue;
+    const values = entry[2]!.split(',');
+    // DA:<line>,<hits> and BRDA:<line>,<block>,<branch>,<taken>; "-" marks a branch whose block never ran.
+    if (entry[1] === 'DA' && values[1] === '0') current.lines.push(Number(values[0]));
+    else if (entry[1] === 'BRDA' && ['0', '-'].includes(values[3] ?? '')) current.branches.push(Number(values[0]));
+    else if (entry[1] === 'LF' || entry[1] === 'BRF') current.found[entry[1] === 'LF' ? 'lines' : 'branches'] = Number(values[0]);
+    else if (entry[1] === 'LH' || entry[1] === 'BRH') current.hit[entry[1] === 'LH' ? 'lines' : 'branches'] = Number(values[0]);
+  }
+  for (const gaps of files.values()) {
+    for (const metric of ['lines', 'branches'] as const) {
+      gaps[metric] = [...new Set(gaps[metric])].filter(line => Number.isInteger(line) && line > 0).sort((first, second) => first - second);
+    }
+  }
+  return files;
+}
+
+function ranges(lines: number[]): string {
+  const parts: string[] = [];
+  for (let start = 0; start < lines.length;) {
+    let end = start;
+    while (end + 1 < lines.length && lines[end + 1] === lines[end]! + 1) end += 1;
+    parts.push(start === end ? `${lines[start]}` : `${lines[start]}-${lines[end]}`);
+    start = end + 1;
+  }
+  return parts.length > 12 ? `${parts.slice(0, 12).join(', ')} and ${parts.length - 12} more ranges` : parts.join(', ');
+}
+
+function coverageFailure(failures: CoverageFailure[], candidate: string, baseline: string, reports: string,
+  policy: Policy): ScannerFailure {
+  const after = coverageGaps(join(reports, 'candidate', 'lcov.info'), candidate);
+  const before = coverageGaps(join(reports, 'baseline', 'lcov.info'), baseline);
+  const share = Math.floor(20 / failures.length);
+  const diagnostics: Diagnostic[] = [];
+  let total = 0;
+  for (const { metric, message } of failures) {
+    const gaps = [...after].filter(([, file]) => file[metric].length);
+    // Gaps the candidate added come first: a gap that the baseline already had does not explain a regression.
+    const added = gaps.filter(([path, file]) => file[metric].length > (before.get(path)?.[metric].length ?? 0));
+    const selected = (added.length ? added : gaps).sort(([first, a], [second, b]) =>
+      b[metric].length - a[metric].length || first.localeCompare(second));
+    total += Math.max(selected.length, 1);
+    if (!selected.length) diagnostics.push({ tool: 'tests', ruleId: `coverage.${metric}`, message: clean(message, 1000) });
+    for (const [path, file] of selected.slice(0, share)) {
+      const [line, found, hit] = [file[metric][0]!, file.found[metric], file.hit[metric]];
+      diagnostics.push({ tool: 'tests', ruleId: `coverage.${metric}`, ...(isRepairableSourcePath(path, policy) ? { path, line } : {}),
+        message: clean(`${message}. ${path}:${line} has ${metric} coverage ${found ? Math.round(hit / found * 10_000) / 100 : 100}% ` +
+          `(${hit} of ${found}); uncovered ${metric === 'lines' ? 'lines' : 'branches at lines'} ${ranges(file[metric])}`, 1000) });
+    }
+  }
+  const { lines, branches, maxDrop } = policy.coverage;
+  return checkFailure('Candidate coverage failed the immutable policy', diagnostics, total,
+    `Coverage must stay at or above ${lines}% of lines and ${branches}% of branches, and drop at most ${maxDrop} points from the baseline`,
+    ['Add tests that run the uncovered lines and branches, or remove code that cannot run',
+      'Keep the coverage policy and thresholds unchanged']);
+}
+
+export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false): Coverage {
+  const files = globSync(policy.testPaths, { cwd: checkout }).sort();
   if (!files.length || files.length > 1000) throw new Error('No tests discovered or test-file limit exceeded');
+  // The compiler prints paths relative to the real working directory, so a symbolic link in the path must not differ.
+  const directory = realpathSync(checkout);
   mkdirSync(reports, { recursive: true });
   const environment = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'CI']
     .flatMap(name => process.env[name] === undefined ? [] : [[name, process.env[name]!]]));
-  const execute = (args: string[]) => {
+  const execute = (args: string[], classify: (stdout: string) => ScannerFailure | undefined) => {
     const result = spawnSync(process.execPath, args, {
       cwd: directory, encoding: 'utf8', timeout: 600_000, maxBuffer: 64_000_000,
       env: environment,
@@ -116,13 +302,52 @@ export function runTestSuite(directory: string, policy: Policy, reports: string)
     process.stdout.write(result.stdout ?? '');
     process.stderr.write(result.stderr ?? '');
     if (result.error) throw new Error(`Typecheck or test execution could not complete: ${result.error.message}`);
-    if (result.status !== 0) throw new Error('Typecheck or test execution failed');
+    // Only a normal failing exit with parsed evidence proves a candidate defect; a signal or unparsed output does not.
+    if (result.status !== 0) {
+      throw (diagnose && result.signal === null ? classify(result.stdout ?? '') : undefined) ??
+        new Error('Typecheck or test execution failed');
+    }
   };
-  execute([join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--project', join(directory, 'tsconfig.json')]);
+  execute([join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--pretty', 'false', '--project', join(directory, 'tsconfig.json')],
+    output => typecheckFailure(output, policy));
+  const tap = join(reports, 'tests.tap');
   execute([join(root, 'node_modules/c8/bin/c8.js'), '--config', join(root, '.github/sdlc/coverage.json'),
     '--reports-dir', reports, '--temp-directory', join(reports, 'raw'),
-    ...policy.sourcePaths.map(pattern => `--include=${pattern}`), process.execPath, '--test', ...files]);
+    ...policy.sourcePaths.map(pattern => `--include=${pattern}`), process.execPath, '--test',
+    '--test-reporter=spec', '--test-reporter-destination=stdout', '--test-reporter=tap', `--test-reporter-destination=${tap}`,
+    ...files], () => {
+    let report: string;
+    try { report = readFileSync(tap, 'utf8'); } catch { return undefined; }
+    return testFailure(report, directory, policy);
+  });
   return coverageSchema.parse(JSON.parse(readFileSync(join(reports, 'coverage-summary.json'), 'utf8')));
+}
+
+// Candidate code runs in this job and can write its outputs, so the check result accepts only the narrow repair shape.
+export function validateTests(candidate: string, baseline: string, policy: Policy, reports: string): Coverage {
+  let before: Coverage;
+  try {
+    before = runTestSuite(baseline, policy, join(reports, 'baseline'));
+  } catch (error) {
+    throw new Error(`Baseline tests failed before the candidate ran: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const after = runTestSuite(candidate, policy, join(reports, 'candidate'), true);
+  const failures = coverageFailures(before, after, policy);
+  if (failures.length) throw coverageFailure(failures, candidate, baseline, reports, policy);
+  return after;
+}
+
+function reportFailure(check: () => void, fallback: string): void {
+  try {
+    check();
+  } catch (error) {
+    if (process.env.GITHUB_OUTPUT) {
+      const diagnostics = error instanceof Error ? error.message.slice(0, 6000) : fallback;
+      appendFileSync(process.env.GITHUB_OUTPUT, `diagnostics=${JSON.stringify(diagnostics)}\n`);
+      if (error instanceof ScannerFailure) appendFileSync(process.env.GITHUB_OUTPUT, `blocker=${JSON.stringify(error.blocker)}\n`);
+    }
+    throw error;
+  }
 }
 
 if (import.meta.main) {
@@ -132,24 +357,17 @@ if (import.meta.main) {
     const candidate = resolve(process.argv[3] ?? 'source');
     const baseline = resolve(process.argv[4] ?? 'baseline');
     const reports = resolve(process.env.SDLC_COVERAGE_DIR ?? '.sdlc-output/coverage');
-    const before = runTestSuite(baseline, policy, join(reports, 'baseline'));
-    const after = runTestSuite(candidate, policy, join(reports, 'candidate'));
-    validateCoverage(before, after, policy);
-    console.log(`Coverage passed: lines ${after.total.lines.pct}%, branches ${after.total.branches.pct}%`);
+    reportFailure(() => {
+      const after = validateTests(candidate, baseline, policy, reports);
+      console.log(`Coverage passed: lines ${after.total.lines.pct}%, branches ${after.total.branches.pct}%`);
+    }, 'Test validation failed');
   } else if (command === 'sarif') {
-    try {
+    reportFailure(() => {
       const directory = process.argv[3]!;
       const files = readdirSync(directory).filter(file => file.endsWith('.sarif')).sort();
       if (!files.length) throw new Error('CodeQL did not produce a SARIF report');
       for (const file of files) validateSarif(JSON.parse(readFileSync(join(directory, file), 'utf8')));
-    } catch (error) {
-      if (process.env.GITHUB_OUTPUT) {
-        const diagnostics = error instanceof Error ? error.message.slice(0, 6000) : 'CodeQL validation failed';
-        appendFileSync(process.env.GITHUB_OUTPUT, `diagnostics=${JSON.stringify(diagnostics)}\n`);
-        if (error instanceof ScannerFailure) appendFileSync(process.env.GITHUB_OUTPUT, `blocker=${JSON.stringify(error.blocker)}\n`);
-      }
-      throw error;
-    }
+    }, 'CodeQL validation failed');
   } else if (command === 'audit') {
     validateAudit(JSON.parse(readFileSync(process.argv[3]!, 'utf8')));
   } else if (command === 'secrets') {

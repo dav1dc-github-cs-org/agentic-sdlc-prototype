@@ -242,6 +242,10 @@ jobs:
     if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'validate'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Candidate code runs in this job, so the check result accepts these outputs only as a coding-repair request.
+    outputs:
+      diagnostics: ${{ steps.suite.outputs.diagnostics }}
+      blocker: ${{ steps.suite.outputs.blocker }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -282,6 +286,7 @@ jobs:
           npm ci --ignore-scripts --prefix baseline
           npm ci --ignore-scripts --prefix source
       - name: Execute baseline and candidate tests under immutable coverage policy
+        id: suite
         run: node control/src/validate.ts tests source baseline
         env:
           SDLC_COVERAGE_DIR: ${{ runner.temp }}/coverage

@@ -1133,6 +1133,51 @@ test('security findings return to coding with a bounded repair loop', async () =
   assert.equal(platform.published, 0);
 });
 
+test('a proven validate failure gets bounded coding repairs that see its file and line', async () => {
+  const { platform, controller } = await coding();
+  const validate = async () => {
+    for (let step = 0; step < 6 && platform.stored!.state.job!.stage !== 'validate'; step += 1) {
+      platform.finish();
+      await controller.tick(123);
+    }
+    assert.equal(platform.stored!.state.job!.stage, 'validate');
+  };
+  platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'First' }] }); await controller.tick(123);
+  platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'Both tasks' }] }); await controller.tick(123);
+  await validate();
+  const location = 'src/text/cut.ts:5 has branches coverage 87.5% (7 of 8); uncovered branches at lines 5';
+  const blocker = { category: 'candidate_defect' as const, scope: 'repository' as const, paths: ['src/text/cut.ts'],
+    constraint: 'Coverage policy', remedies: ['Add tests that run the uncovered branch'], diagnostics: [{ tool: 'tests' as const,
+      ruleId: 'coverage.branches', path: 'src/text/cut.ts', line: 5, message: `branches coverage regressed. ${location}` }] };
+  const summary = `Required checks failed or did not run: tests.\n\nTest diagnostics (untrusted check data):\n${location}`;
+  platform.finish({ outcome: 'changes_requested', summary, blocker, inputSha: 'f'.repeat(40) }, 'failure');
+  await controller.tick(123);
+  assert.match(platform.stored!.state.error!, /Stale or unrecognized worker result/);
+  assert.equal(platform.stored!.state.repairs, 0);
+  await controller.tick(123);
+  for (let repair = 1; repair <= policy.maxRepairs; repair += 1) {
+    platform.finish({ outcome: 'changes_requested', summary, blocker }, 'failure');
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.equal(state.job!.stage, 'code');
+    assert.equal(state.repairs, repair);
+    assert.ok(state.job!.feedback.includes(location));
+    assert.match(platform.outputs.get(`recovery:${state.recoveries!.at(-1)!.id}`)!,
+      /Category: \*\*candidate_defect\*\*\. Action: \*\*repair\*\*\. Status: \*\*active\*\*[\s\S]*src\/text\/cut\.ts:5 has branches/);
+    platform.finish({ changes: [{ path: 'src/text/cut.ts', content: `Repair ${repair}` }] });
+    await controller.tick(123);
+    await validate();
+  }
+  platform.finish({ outcome: 'changes_requested', summary, blocker }, 'failure');
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  assert.equal(state.phase, 'blocked');
+  assert.equal(state.repairs, policy.maxRepairs);
+  assert.equal(state.recoveries!.at(-1)!.status, 'exhausted');
+  assert.ok(state.error!.includes(location));
+  assert.equal(platform.published, 0);
+});
+
 test('late review findings invalidate evidence and force every gate after a no-change repair', async () => {
   const { platform, controller } = await coding();
   platform.finish({ changes: [{ path: 'feature.txt', content: 'First' }] });

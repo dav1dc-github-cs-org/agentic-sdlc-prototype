@@ -393,3 +393,43 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
     } }).blocker, blocked);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+test('a failed test check can request only a coding repair through its untrusted outputs', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-test-result-'));
+  const script = resolve('src/worker.ts');
+  try {
+    const execute = (tests: { result: string; outputs?: { diagnostics?: string; blocker?: string } }) => {
+      execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
+        ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: 'validate',
+        SDLC_CHECK_RESULTS: JSON.stringify({ prepare: { result: 'success' }, tests }), GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '1',
+      } });
+      return JSON.parse(readFileSync(join(directory, '.sdlc-output/result.json'), 'utf8'));
+    };
+    const diagnostic = { tool: 'tests', ruleId: 'coverage.branches', path: 'src/text/cut.ts', line: 5,
+      message: 'branches coverage regressed from 100% to 87.5% (maximum drop 0 points)' };
+    const blocker = { category: 'candidate_defect', scope: 'repository', paths: ['src/text/cut.ts'],
+      constraint: 'Coverage policy', diagnostics: [diagnostic], remedies: ['Add tests for the uncovered branch'] };
+    const outputs = { diagnostics: JSON.stringify(`Candidate coverage failed\n${diagnostic.message}`), blocker: JSON.stringify(blocker) };
+    const accepted = execute({ result: 'failure', outputs });
+    assert.equal(accepted.outcome, 'changes_requested');
+    assert.deepEqual(accepted.blocker, blocker);
+    assert.ok(accepted.summary.endsWith(`Test diagnostics (untrusted check data):\nCandidate coverage failed\n${diagnostic.message}`));
+    const generic = execute({ result: 'failure' }).blocker;
+    assert.equal(generic.category, 'incomplete_work');
+    assert.deepEqual(generic.diagnostics, [{ tool: 'platform', message: 'tests: failure' }]);
+    for (const forged of [
+      { ...blocker, category: 'baseline_defect' }, { ...blocker, scope: 'task' }, { ...blocker, diagnostics: [] },
+      { ...blocker, diagnostics: [{ ...diagnostic, tool: 'codeql' }] },
+      { ...blocker, paths: ['test/existing.test.ts'] }, { ...blocker, paths: ['src/controller.ts'] },
+      { ...blocker, diagnostics: [{ ...diagnostic, path: '.github/workflows/ci.yml' }] },
+      { ...blocker, diagnostics: [{ ...diagnostic, path: '../outside.ts' }] },
+    ]) {
+      assert.deepEqual(execute({ result: 'failure', outputs: { ...outputs, blocker: JSON.stringify(forged) } }).blocker, generic);
+    }
+    assert.deepEqual(execute({ result: 'failure', outputs: { ...outputs, blocker: '{' } }).blocker, generic);
+    const cancelled = execute({ result: 'cancelled', outputs });
+    assert.deepEqual(cancelled.blocker.diagnostics, [{ tool: 'platform', message: 'tests: cancelled' }]);
+    assert.doesNotMatch(cancelled.summary, /Test diagnostics/);
+    assert.equal(execute({ result: 'success', outputs }).outcome, 'pass');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});

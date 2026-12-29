@@ -1044,8 +1044,8 @@ attempt fingerprints before another job is dispatched.
 | Category | Recovery |
 | --- | --- |
 | `transient` | Bounded retry with an earliest retry time of 30 seconds, then exponential backoff |
-| `candidate_defect` | Targeted coding repair within both repair and attempt budgets |
-| `incomplete_work` | Continue the original registered stage, or execute an explicitly permitted acceptance-preserving coding split |
+| `candidate_defect` | Targeted coding repair within both repair and attempt budgets; a failed test check reports one only for a proven candidate cause, see [Blocked Validation Repairs](#blocked-validation-repairs) |
+| `incomplete_work` | Continue the original registered stage, or execute an explicitly permitted acceptance-preserving coding split; a deterministic check stage reruns an identical input only once |
 | `approval_conflict` | Prepare an amendment only for an already approved plan when no ready work or pending amendment prevents it and the trusted head is current; otherwise wait for a decision |
 | `decision_required` | Use an exact unused option only when the approved plan contains a matching grant; otherwise use the human amendment path |
 | `capability_gap` | Wait for a maintainer prerequisite; do not treat protected paths or missing tools as baseline defects or dispatch maintenance |
@@ -1057,8 +1057,10 @@ retry time, not a promise of a 30-second restart. Artifact and cost retrieval
 retain their existing same-job, timeout-bounded recollection behavior.
 Recovery attempt counts are separate from the global 40-job and two-repair
 budgets, which never reset merely because a worker changes its explanation.
-Identical deterministic repair keys stop early. Stage/task/step fingerprints
-avoid sharing one retry counter between unrelated work. History has at most
+Identical deterministic repair keys stop early. A continuation of a `scan`,
+`validate`, or `integrate` check also stops when its input was already rerun:
+the same commit, revision, and plan give the same result. Stage/task/step
+fingerprints avoid sharing one retry counter between unrelated work. History has at most
 40 recovery records and 40 amendment decisions. Only one current draft is kept,
 limited to 300 KB of serialized changes; lifecycle writes are capped at 1 MB.
 
@@ -1287,3 +1289,38 @@ receipt never clears an earlier incomplete-history warning. Turning
   and approve the exact amendment to retain source. Full `/sdlc revise` remains
   available when starting over is intended. Retry
   cannot bypass the trusted-revision check or automatically refresh old feedback.
+
+### Blocked Validation Repairs
+
+The `validate` stage runs the baseline suite first and then the candidate
+suite. The trusted test validator classifies only a candidate failure that it
+can prove: TypeScript errors, failing tests, or coverage below the policy
+minimum or below the baseline. It reports the failure as a `candidate_defect`
+with `tests` diagnostics. The controller then requests a targeted coding repair
+within the repair and attempt budgets. A repair makes a new candidate commit, so
+every gate runs again.
+
+1. Read the recovery comment. Its "Test diagnostics (untrusted check data)"
+  section names the type errors, the failing tests with their locations and
+  first error lines, or the files with uncovered lines and branches and the
+  baseline and candidate percentages. Coverage gaps that the candidate added
+  come first.
+2. A diagnostic sets `path` only when a coding repair may change that file.
+  Protected files and test files appear only in the message text. Thus a
+  failing immutable test asks for a source repair, never for baseline
+  maintenance.
+3. If the section is missing, inspect the linked run's validator step and the
+  `sdlc-coverage` artifact. It keeps the `lcov.info` and `tests.tap` reports of
+  both suites.
+4. A baseline failure, a timeout, a signal, or output that the validator cannot
+  parse has no structured cause. The check reports `incomplete_work`, which
+  reruns the same input once and then blocks. Repair the baseline or the
+  environment through a reviewed change, then continue as in
+  [Blocked Scan Repairs](#blocked-scan-repairs).
+5. The tests job runs candidate code, which can write that job's outputs. The
+  result job accepts a test blocker only when the tests job failed, and only
+  for a repository-wide `candidate_defect` whose diagnostics all come from
+  `tests` and whose paths a coding repair may change. Other output falls back to
+  the generic failed-check blocker.
+6. Repair the code or add tests. Do not lower thresholds, change the coverage
+  policy, or remove existing tests.

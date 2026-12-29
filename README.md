@@ -170,7 +170,8 @@ and unsafe output. The controller verifies path authority, records attempted
 remedies, and uses bounded backoff, targeted repair, checkpoint continuation,
 an approved delegated decision, or an explicit human approval path. Unrelated
 ready tasks can continue after a task-local block, but not a repository-wide
-trust failure. Repeated identical deterministic repairs stop spending budget.
+trust failure. Repeated identical deterministic repairs and check reruns stop
+spending budget.
 
 A `capability_gap` means a required tool, permission, or protected-path access
 is unavailable. It remains a maintainer prerequisite even if the report names
@@ -239,7 +240,7 @@ compiler upgrades require deliberate review and validation.
 | [Dependencies](src/dependencies.ts) | Pinned artifact preflight, alternatives, integrity and patch provenance |
 | [GitHub adapter](src/github.ts) | Compare-and-swap state, task links, authenticated run discovery, restricted publishing |
 | [Worker](src/worker.ts) | Validate registered jobs and package bounded proposals |
-| [Validation](src/validate.ts) | Actual tests, coverage comparison, scanner-result enforcement |
+| [Validation](src/validate.ts) | Actual tests, coverage comparison, scanner-result enforcement, proven-failure diagnostics |
 | [Policy](.github/sdlc/policy.json) | File restrictions, test discovery, thresholds, and execution budgets |
 | [Targets](src/targets.ts) | Foreign target registry, binding checks, and target-qualified run identity |
 | [Reconcile](src/reconcile.ts) | Issue and target selection, per-target failure isolation, stale-run rejection |
@@ -381,7 +382,11 @@ Failed CodeQL gates include bounded rule, file, line, and severity diagnostics
 in repair feedback when available, alongside the workflow evidence link. These
 diagnostics are untrusted context, not permission to suppress a finding or pass
 a failed check. See [Blocked Scan Repairs](docs/operations.md#blocked-scan-repairs)
-before retrying a blocked lifecycle.
+before retrying a blocked lifecycle. A failed `validate` gate reports the
+candidate's type errors, failing tests, or uncovered files, lines, and
+percentages in the same way, as a coding repair request. A baseline failure,
+timeout, or unexplained failure is not classified and reruns the same input only
+once. See [Blocked Validation Repairs](docs/operations.md#blocked-validation-repairs).
 Agent-authored plan and evidence text has GitHub closing keywords neutralized
 before publication, so only the controller-authored epic reference can close an
 issue when the PR merges.
@@ -389,7 +394,8 @@ issue when the PR merges.
 ## Bounds and Limitations
 
 - Six tasks, up to twelve approved execution steps per task, two automatic
- repair rounds, two attempts per recovery category and task/step, and
+ repair rounds, two attempts per recovery category and task/step (one rerun
+ of an identical check input), and
  forty total jobs per lifecycle by default. Manual retry does not reset the
  total job budget.
 - Each agent execution has a 30-minute timeout. The per-inference-job AI credit

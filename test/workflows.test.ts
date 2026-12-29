@@ -127,6 +127,11 @@ test('checks cannot pass by silently skipping a required stage', () => {
   const gate = workflow.jobs.codeql.steps.find((step: { id?: string }) => step.id === 'findings');
   assert.match(gate.run, /validate\.ts sarif/);
   assert.equal(gate['continue-on-error'], undefined);
+  assert.deepEqual(workflow.jobs.tests.outputs, {
+    diagnostics: '${{ steps.suite.outputs.diagnostics }}', blocker: '${{ steps.suite.outputs.blocker }}' });
+  const suite = workflow.jobs.tests.steps.find((step: { id?: string }) => step.id === 'suite');
+  assert.equal(suite.run, 'node control/src/validate.ts tests source baseline');
+  assert.equal(suite['continue-on-error'], undefined);
   const result = workflow.jobs.result.steps.find((step: { env?: Record<string, string> }) => step.env?.SDLC_CHECK_RESULTS);
   assert.equal(result.env.SDLC_CHECK_RESULTS, '${{ toJSON(needs) }}');
 });

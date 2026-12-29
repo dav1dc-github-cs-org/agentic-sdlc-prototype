@@ -616,7 +616,7 @@ flowchart TD
     GateResult["Separate result job checks required job conclusions"]
     GateIntegration["This repository: read exact three-way trees and approved conflict resolutions"]
     GatePass["Return pass report"]
-    GateFail["Return structured blocker with failed jobs and CodeQL diagnostics"]
+    GateFail["Return structured blocker with failed jobs and CodeQL or test diagnostics"]
     GateController["Controller authenticates result and chooses next phase"]
 
     GateSource -->|"Manifest and bundle, restored offline in each job"| GatePrepare
@@ -630,9 +630,10 @@ flowchart TD
     GateSecrets --> GateResult
     GateAudit -->|"Audit fails; secret step is skipped"| GateResult
     GateStage -->|"validate"| GateInstall --> GateBaseline
-    GateBaseline --> GateCandidate --> GateCoverage --> GateResult
-    GateBaseline -->|"Failure"| GateResult
-    GateCandidate -->|"Failure"| GateResult
+    GateBaseline --> GateCandidate --> GateCoverage
+    GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
+    GateBaseline -->|"Failure with no structured cause"| GateResult
+    GateCandidate -->|"Failure and any proven cause"| GateResult
     GateStage -->|"integrate for this repository"| GateIntegration --> GateResult
     GateResult -->|"Required jobs and stage-specific receipt are valid"| GatePass
     GateResult -->|"Required job or stage-specific receipt is not valid"| GateFail
@@ -681,6 +682,24 @@ diagnostics fall back to the failed job names and run link; they cannot turn a
 failed check into a pass. The full SARIF remains in the `sdlc-codeql` artifact.
 Registered job, approved plan, trusted revision, and source-commit checks remain
 unchanged.
+
+The test validator writes the same two outputs when the candidate fails. It
+classifies only a cause that the candidate run proves: TypeScript errors,
+failing tests, or coverage below the policy minimum or below the baseline. It
+stops at the first failing step and reports it as one `candidate_defect` with at
+most 20 `tests` diagnostics. They give the file and line, the test name and
+first error lines, or the baseline and candidate percentages with the uncovered
+lines and branches. Coverage gaps that the candidate added come before gaps that
+the baseline already had. A diagnostic names a path only when a coding repair
+may change that file, so a failing immutable test asks for a source repair and
+never for baseline maintenance. A baseline failure, timeout, signal, or unparsed
+output has no structured cause. The tests job runs candidate code, which can
+write that job's outputs. The result job therefore accepts its blocker only when
+the tests job failed, not when it was cancelled or skipped. The blocker must
+also be a repository-wide `candidate_defect` with only `tests` diagnostics and
+repairable paths. The result job labels the text as untrusted check data. Other
+output keeps the generic failed-job blocker. The `sdlc-coverage` artifact keeps
+each suite's `lcov.info` and `tests.tap` reports.
 
 The security and final review agents assess the complete integrated diff and
 available evidence. They are advisory assessments with limited tool access,
@@ -773,7 +792,7 @@ flowchart TD
     RecoveryDelegated -->|"Invalidate old gate evidence and resume stage"| RecoveryActive
     RecoveryFindings -->|"Permitted repair and new remedy within budget"| RecoveryCode
     RecoveryFindings -->|"Transient failure within budget"| RecoveryRetry
-    RecoveryFindings -->|"Incomplete work within budget"| RecoveryContinue
+    RecoveryFindings -->|"Incomplete work within budget, not a repeated check input"| RecoveryContinue
     RecoveryContinue -->|"Revalidate draft and original acceptance"| RecoveryActive
     RecoveryFindings -->|"Task-local wait with unrelated ready work"| RecoveryReadyTask
     RecoveryFindings -->|"Capability prerequisite with unrelated ready work"| RecoveryPrerequisite
@@ -843,7 +862,8 @@ flowchart TD
 - **Structured recovery:** verified categories route separately. Automatic retries,
   repairs, continuations and splits are bounded by fingerprint, stage, task/step,
   global jobs and repairs. Identical deterministic repairs stop without another
-  inference. Task-local blockers permit unrelated ready tasks; repository trust
+  inference, and a deterministic check stage reruns an identical input only
+  once. Task-local blockers permit unrelated ready tasks; repository trust
   failures do not. Retry and continuation resume the original registered stage;
   only coding repairs and approved coding steps route to coding. Invalid recovery
   payloads consume bounded worker failures.
@@ -965,11 +985,12 @@ flowchart LR
     ComponentWorker -->|"Check approval integrity"| ComponentLifecycle
     ComponentWorker -->|"Validate runtime policy, job inputs and reports"| ComponentContracts
     ComponentWorker -->|"Collect bounded text changes"| ComponentChanges
-    ComponentWorker -->|"Shared permission and draft-path checks"| ComponentChanges
+    ComponentWorker -->|"Shared permission, draft-path, and test-blocker path checks"| ComponentChanges
     ComponentWorker -->|"Isolated pinned artifact preflight"| ComponentDependencies
     ComponentWorker -->|"Fetch, bundle, verify, and restore target source"| ComponentSource
     ComponentSource -->|"Resolve the registered target"| ComponentTargets
     ComponentValidate -->|"Read trusted policy"| ComponentContracts
+    ComponentValidate -->|"Name only repairable diagnostic paths"| ComponentChanges
 ```
 
 ### Component Inventory
@@ -991,7 +1012,7 @@ flowchart LR
 | [GitHub](../src/github.ts) | Effects | Adapter | State and repository writes |
 | [Worker](../src/worker.ts) | Execution | CLI | Prepare, fetch target source, and package results |
 | [Source](../src/source.ts) | Execution | Transport | Bundle target commits without executing them and restore them offline |
-| [Validator](../src/validate.ts) | Execution | CLI | Run tests and enforce gates |
+| [Validator](../src/validate.ts) | Execution | CLI | Run tests, enforce gates, and report proven candidate failures |
 
 ## State and Evidence
 
@@ -1320,7 +1341,7 @@ a gate; being near the cap alone must not invalidate a completed review.
 | Consecutive infrastructure failures before blocking | 2 |
 | Total registered jobs per lifecycle | 40 |
 | Approved execution steps per split task | 2 to 12; original acceptance criteria retained |
-| Automatic attempts per recovery fingerprint | 2; coding repairs also consume the shared repair budget |
+| Automatic attempts per recovery fingerprint | 2; coding repairs also consume the shared repair budget; a check stage reruns an identical input once |
 | Recovery records and amendment decisions | Up to 40 of each |
 | Retained draft or maintenance proposal changes | Up to 300,000 serialized bytes each |
 | Recovery transition and persisted state size | 900,000-byte transition check; 1,000,000-byte write limit |

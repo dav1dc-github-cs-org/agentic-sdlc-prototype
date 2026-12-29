@@ -18,6 +18,16 @@ export function isProtectedPath(path: string, policy: Policy): boolean {
     policy.protectedPaths.some(pattern => posix.matchesGlob(normalized, pattern.toLowerCase()));
 }
 
+export function isSafePath(path: string): boolean {
+  return /^[a-zA-Z0-9_./-]+$/.test(path) && !path.startsWith('/') &&
+    !path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git');
+}
+
+// Test-check diagnostics name only paths a coding repair may edit, so a candidate failure never routes to baseline maintenance.
+export function isRepairableSourcePath(path: string, policy: Policy): boolean {
+  return path.length <= 240 && isSafePath(path) && !isTestPath(path, policy) && !isProtectedPath(path, policy);
+}
+
 export interface Capabilities {
   stage: Stage;
   canProposeChanges: boolean;
@@ -94,10 +104,7 @@ export function validateChanges(changes: Change[], stage: Stage, policy: Policy,
   let bytes = 0;
   for (const change of changes) {
     const path = change.path;
-    if (!/^[a-zA-Z0-9_./-]+$/.test(path) || path.startsWith('/') ||
-        path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
-      throw new Error(`Unsafe file path: ${path}`);
-    }
+    if (!isSafePath(path)) throw new Error(`Unsafe file path: ${path}`);
     const normalized = path.toLowerCase();
     if (seen.has(normalized)) throw new Error('Duplicate or case-colliding file paths');
     if ([...seen].some(previous => normalized.startsWith(`${previous}/`) || previous.startsWith(`${normalized}/`))) {

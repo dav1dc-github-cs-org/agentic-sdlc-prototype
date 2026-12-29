@@ -51,6 +51,35 @@ test('structured recovery verifies baseline ownership and stops identical determ
   assert.deepEqual(lifecycleSchema.parse(JSON.parse(JSON.stringify(state))), JSON.parse(JSON.stringify(state)));
 });
 
+test('an unexplained check failure reruns once and never repeats an identical input', () => {
+  const state = approvedState();
+  state.phase = 'validating';
+  const blocker = { category: 'incomplete_work' as const, scope: 'repository' as const, paths: [],
+    constraint: 'Required deterministic checks have not completed successfully',
+    diagnostics: [{ tool: 'platform' as const, message: 'tests: failure' }], remedies: ['Inspect the failed check'] };
+  const first = startJob(state, 'validate', at);
+  const report = { jobId: first.id, inputSha: baseSha, outcome: 'changes_requested' as const, summary: 'Checks failed', changes: [], blocker };
+  const recovery = routeRecovery(state, first, report, policy, [], at);
+  assert.equal(recovery.action, 'continue');
+  assert.equal(recovery.status, 'active');
+  assert.equal(state.phase, 'validating');
+  const rerun = startJob(state, 'validate', at);
+  routeRecovery(state, rerun, { ...report, jobId: rerun.id }, policy, [], at);
+  assert.equal(recovery.status, 'exhausted');
+  assert.equal(recovery.attempts, 1);
+  assert.equal(state.phase, 'blocked');
+
+  // Other stages keep their attempt budget: an agent can make progress with the same input.
+  const coding = approvedState();
+  coding.phase = 'coding';
+  for (let attempt = 1; attempt <= policy.maxJobAttempts; attempt += 1) {
+    const job = startJob(coding, 'code', at);
+    routeRecovery(coding, job, { ...report, jobId: job.id, blocker: { ...blocker, scope: 'task' } }, policy, [], at);
+    assert.equal(coding.recoveries![0]!.status, 'active');
+    assert.equal(coding.recoveries![0]!.attempts, attempt);
+  }
+});
+
 test('capability gaps remain prerequisite blockers even when they mention immutable files', () => {
   const state = approvedState();
   state.tasks.push({ id: 'independent', title: 'Independent', description: 'Separate work',
