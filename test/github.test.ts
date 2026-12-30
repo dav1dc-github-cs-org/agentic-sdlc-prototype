@@ -1,18 +1,17 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
 import { GitHub, decodeCostArchive, decodeReportArchive, neutralizeClosingKeywords } from '../src/github.ts';
 import { Controller, RetryablePlatformError } from '../src/controller.ts';
-import { policySchema, type Policy } from '../src/contracts.ts';
+import type { Policy } from '../src/contracts.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { createLifecycle, recordChange, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
+import { policy } from './policy.ts';
 
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const baseSha = 'a'.repeat(40);
 const newSha = 'b'.repeat(40);
 

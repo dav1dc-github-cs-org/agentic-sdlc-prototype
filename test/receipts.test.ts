@@ -7,14 +7,14 @@ import test from 'node:test';
 import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
 import { parse } from 'yaml';
-import { policySchema, type Intake } from '../src/contracts.ts';
+import type { Intake } from '../src/contracts.ts';
 import { GitHub } from '../src/github.ts';
 import {
   decodeReceiptArchive, maxInspectedRuns, pollReceipts, receiptArtifact, receiptSchema, renderIntakeWorkflow,
 } from '../src/receipts.ts';
 import { intakeTemplate, intakeWorkflow, receiptWorkflow, type Target } from '../src/targets.ts';
+import { policy } from './policy.ts';
 
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const receiptRef = 'd'.repeat(40);
 const controlSha = 'c'.repeat(40);
 const callerSha = 'e'.repeat(40);

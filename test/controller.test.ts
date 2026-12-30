@@ -1,18 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Controller, RetryablePlatformError, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
-import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type FeedbackThread, type Intake,
+import { costSchema, lifecycleSchema, migrateLifecycle, type Change, type Cost, type FeedbackThread, type Intake,
   type Policy, type Report, type Verdict } from '../src/contracts.ts';
 import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
 import { adoptControlRevision, createLifecycle, currentBaselineCoverage, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import { fileDigest } from '../src/dependencies.ts';
+import { policy as basePolicy } from './policy.ts';
 
-const policy = { ...policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8'))), preflight: false };
+const policy = { ...basePolicy, preflight: false };
 const baseSha = 'a'.repeat(40);
 
 class FakePlatform implements Platform {
@@ -200,9 +201,9 @@ function controllerProcessFixture(states: Record<string, unknown>, interruptWrit
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-controller-migration-'));
   const store = join(directory, 'store.json');
   const preload = join(directory, 'mock-github.mjs');
-  // The entry point reads configuration from its working directory; an empty registry keeps a deployment's targets out.
+  // The entry point reads configuration from its working directory; this keeps a deployment's targets and feedback out.
   mkdirSync(join(directory, '.github/sdlc'), { recursive: true });
-  copyFileSync('.github/sdlc/policy.json', join(directory, '.github/sdlc/policy.json'));
+  writeFileSync(join(directory, '.github/sdlc/policy.json'), JSON.stringify(basePolicy));
   writeFileSync(join(directory, '.github/sdlc/targets.json'), JSON.stringify({ schemaVersion: 1, targets: [] }));
   writeFileSync(store, JSON.stringify({ states, comments: {}, requests: [], writes: [], interruptWrite }));
   writeFileSync(preload, String.raw`

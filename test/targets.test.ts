@@ -5,14 +5,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Octokit } from '@octokit/rest';
 import { GitHub } from '../src/github.ts';
-import { lifecycleSchema, migrateLifecycle, policySchema } from '../src/contracts.ts';
+import { lifecycleSchema, migrateLifecycle } from '../src/contracts.ts';
 import { createLifecycle, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { approvePlan, makePlan } from '../src/domain.ts';
 import {
   intakeWorkflow, loadRegistry, parseRegistry, parseRunTitle, receiptWorkflow, registryPath, runTitle, targetBindingChanged,
 } from '../src/targets.ts';
+import { policy } from './policy.ts';
 
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const baseSha = 'a'.repeat(40);
 const newSha = 'b'.repeat(40);
 const controlSha = 'c'.repeat(40);

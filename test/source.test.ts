@@ -4,7 +4,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { policySchema } from '../src/contracts.ts';
 import { approvePlan, makePlan } from '../src/domain.ts';
 import { createLifecycle, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { beginAmendment, decideAmendment } from '../src/recovery.ts';
@@ -12,8 +11,8 @@ import { bundleFile, createBundle, manifestFile, materialize, readManifest, sour
   workerTarget, type Manifest } from '../src/source.ts';
 import { intakeWorkflow } from '../src/targets.ts';
 import { prepare, source } from '../src/worker.ts';
+import { policy } from './policy.ts';
 
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const target = { id: 42, repository: 'octo/app' };
 const isolated = { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
 

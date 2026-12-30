@@ -3,12 +3,11 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
-import { policySchema } from '../src/contracts.ts';
 import { reconcile, type ReconcileOptions } from '../src/reconcile.ts';
 import { receiptArtifact, renderIntakeWorkflow } from '../src/receipts.ts';
 import { intakeTemplate, intakeWorkflow, receiptWorkflow, runTitle, type Target } from '../src/targets.ts';
+import { policy } from './policy.ts';
 
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const controlSha = 'c'.repeat(40);
 const receiptRef = 'd'.repeat(40);
 const template = readFileSync(intakeTemplate, 'utf8');

@@ -5,11 +5,11 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
-import { blockerSchema, policySchema } from '../src/contracts.ts';
+import { blockerSchema } from '../src/contracts.ts';
 import { alignLines, coverageFailures, hiddenLines, relocatedLines, replay, runTestSuite, ScannerFailure, validateAudit,
   validateCoverage, validateHiddenLines, validateSarif, validateSecrets, validateTests } from '../src/validate.ts';
+import { deployedPolicy, policy } from './policy.ts';
 
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const coverage = (lines: number, branches: number) => ({ total: { lines: { pct: lines }, branches: { pct: branches } } });
 
 test('coverage must meet fixed thresholds and cannot regress against the baseline', () => {
@@ -210,7 +210,9 @@ test('CodeQL entry point emits JSON-encoded failure diagnostics without passing 
     }
     const clean = execute({ runs: [{ tool: { driver: {} }, results: [] }] });
     assert.equal(clean.status, 0, clean.stderr);
-    assert.equal(readFileSync(output, 'utf8'), '');
+    // The real entry point reads the deployed policy, which may request CodeQL advisories.
+    const advisories = deployedPolicy.prFeedback?.sources.includes('pipeline_codeql');
+    assert.equal(readFileSync(output, 'utf8'), advisories ? 'advisories={"diagnostics":[],"omitted":0}\n' : '');
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
