@@ -1047,8 +1047,11 @@ still return it to its stored stage one time without the retry checks. Before
 you resume a paused lifecycle after the upgrade, read the issue. If the
 lifecycle was blocked before the pause and its status comment lists a recovery
 in `waiting_approval`, `waiting_maintainer`, `exhausted`, or `rejected`, do not
-resume it. Use `/sdlc amend <feedback>`, `/sdlc revise <feedback>`, or
-`/sdlc cancel` instead.
+resume it. A paused status comment does not show a pending amendment, so also
+read the issue's record on the `sdlc-state` branch: `issues/<number>.json`, or
+`targets/<id>/issues/<number>.json` for a registered target. If the record has
+an `amendment` field, do not resume the lifecycle either. Use
+`/sdlc amend <feedback>`, `/sdlc revise <feedback>`, or `/sdlc cancel` instead.
 
 For an existing installation:
 
