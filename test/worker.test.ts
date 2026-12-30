@@ -5,15 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { policySchema } from '../src/contracts.ts';
 import { createLifecycle, executionHash, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { describeCapabilities } from '../src/changes.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
-
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
+import { deployedPolicy, policy } from './policy.ts';
 
 test('workers accept only registered jobs at the exact trusted and source revisions', () => {
   const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40));
@@ -54,6 +52,8 @@ test('prepare entry point rejects untrusted workflow identity before creating co
 });
 
 test('prepare entry point loads and validates the registered job before writing context', async () => {
+  // The real entry point writes the deployed policy into the context.
+  const policy = deployedPolicy;
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-prepare-valid-'));
   const script = resolve('src/worker.ts');
   const preload = join(directory, 'mock-fetch.mjs');

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { lifecycleSchema, policySchema, type Cost, type PlanPolicy } from '../src/contracts.ts';
@@ -10,9 +9,9 @@ import {
   acceptDelegatedDecision, activeDecisions, assertCurrentResult, assertPublishable, createLifecycle, deferCost, executionHash, forgetCost, formatObservedModels, nextTask, observeCost, recordChange, recordSpend,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Task,
 } from '../src/lifecycle.ts';
+import { policy } from './policy.ts';
 
 const at = '2026-09-08T12:00:00Z';
-const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const baseSha = 'a'.repeat(40);
 const finalSha = 'b'.repeat(40);
 const tasks: Task[] = [

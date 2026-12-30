@@ -567,7 +567,8 @@ behavior work in your organization.
 Feedback is off when `prFeedback` is absent. To enable it, add this member
 to the existing [control policy](../.github/sdlc/policy.json) through a
 reviewed change. Do not replace the rest of the policy. The setting applies
-to this repository and all registered targets.
+to this repository and all registered targets. The tests do not depend on
+this setting, so `npm run verify` passes with feedback on or off.
 
 ```json
 {
