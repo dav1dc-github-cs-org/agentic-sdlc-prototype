@@ -132,6 +132,8 @@ test('checks cannot pass by silently skipping a required stage', () => {
   assert.deepEqual(coverage.outputs, { coverage: '${{ steps.measure.outputs.coverage }}' });
   const measure = coverage.steps.find((step: { id?: string }) => step.id === 'measure');
   assert.equal(measure.run, 'node control/src/validate.ts baseline baseline');
+  // Each job that runs tests runs them in the test sandbox and uploads only the reports that the trusted side wrote.
+  assert.equal(measure.env.SDLC_TEST_USER, 'sdlc-test');
   assert.equal(coverage.steps.find((step: { with?: { path?: string } }) => step.with?.path === 'baseline').with.ref,
     '${{ needs.prepare.outputs.scan_sha }}');
   assert.equal(workflow.jobs.codeql.steps.find((step: { uses?: string }) => step.uses?.includes('/init@')).with['build-mode'], 'none');
@@ -143,6 +145,9 @@ test('checks cannot pass by silently skipping a required stage', () => {
     diagnostics: '${{ steps.suite.outputs.diagnostics }}', blocker: '${{ steps.suite.outputs.blocker }}' });
   const suite = workflow.jobs.tests.steps.find((step: { id?: string }) => step.id === 'suite');
   assert.equal(suite.run, 'node control/src/validate.ts tests source baseline');
+  assert.equal(suite.env.SDLC_TEST_USER, 'sdlc-test');
+  assert.equal(workflow.jobs.tests.steps.find((step: { with?: { name?: string } }) => step.with?.name === 'sdlc-coverage').with.path,
+    suite.env.SDLC_COVERAGE_DIR);
   assert.equal(suite['continue-on-error'], undefined);
   assert.deepEqual(workflow.jobs.security.outputs, {
     diagnostics: '${{ steps.audit.outputs.diagnostics || steps.secrets.outputs.diagnostics }}',
@@ -642,7 +647,9 @@ test('agents learn the trusted coverage gate and may not hide lines from it', ()
   assert.match(instructions, /use a form with no runtime branch/);
   assert.match(instructions, /Do not add coverage-ignore hints such as `\/\* c8 ignore next \*\/`/);
   assert.match(instructions, /rejects a hint that hides a line that the baseline does not hide/);
-  assert.match(instructions, /Tests must not write, move, or delete a file that `policy\.sourcePaths` selects; the gate also rejects a test run that changes one\. Write test data to a temporary directory\./);
+  assert.match(instructions, /Tests must not write, move, or delete a file that `policy\.sourcePaths` selects; the gate also rejects a test run that changes one\./);
+  assert.match(instructions, /the whole checkout, including `node_modules`, is read-only, and only loopback is available/);
+  assert.match(instructions, /Write test data to `os\.tmpdir\(\)`, and replace network calls with local fixtures or a loopback server/);
   assert.match(instructions, /Research states these rules in the plan's verification approach/);
   assert.match(instructions, /reports `changes_requested` with a `candidate_defect` blocker that names the file and the line/);
 });

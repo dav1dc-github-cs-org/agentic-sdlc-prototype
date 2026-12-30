@@ -250,8 +250,9 @@ jobs:
           retention-days: 14
   coverage:
     needs: prepare
-    # A baseline preflight measures the probed baseline once. Only baseline code runs here, without credentials, and
-    # the numbers are agent context: the result never depends on this job, and the validate gate measures again.
+    # A baseline preflight measures the probed baseline once. Only baseline code runs here, without credentials and in
+    # the same test sandbox as the gate, and the numbers are agent context: the result never depends on this job, and
+    # the validate gate measures again.
     if: >-
       !cancelled() && needs.prepare.result == 'success' && inputs.stage == 'scan' &&
       needs.prepare.outputs.measure_baseline == 'true'
@@ -287,17 +288,19 @@ jobs:
           SCAN_SHA: ${{ needs.prepare.outputs.scan_sha }}
       - name: Install dependencies without lifecycle scripts
         run: npm ci --ignore-scripts --prefix baseline
-      - name: Measure baseline coverage under the trusted configuration
+      - name: Measure baseline coverage in the test sandbox under the trusted configuration
         id: measure
         run: node control/src/validate.ts baseline baseline
         env:
           SDLC_COVERAGE_DIR: ${{ runner.temp }}/coverage
+          SDLC_TEST_USER: sdlc-test
   tests:
     needs: prepare
     if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'validate'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Candidate code runs in this job, so the check result accepts these outputs only as a coding-repair request.
+    # Candidate code runs in this job's test sandbox and writes the test report that these outputs parse, so the check
+    # result accepts them only as a coding-repair request.
     outputs:
       diagnostics: ${{ steps.suite.outputs.diagnostics }}
       blocker: ${{ steps.suite.outputs.blocker }}
@@ -340,11 +343,12 @@ jobs:
         run: |
           npm ci --ignore-scripts --prefix baseline
           npm ci --ignore-scripts --prefix source
-      - name: Execute baseline and candidate tests under immutable coverage policy
+      - name: Execute baseline and candidate tests in the test sandbox under immutable coverage policy
         id: suite
         run: node control/src/validate.ts tests source baseline
         env:
           SDLC_COVERAGE_DIR: ${{ runner.temp }}/coverage
+          SDLC_TEST_USER: sdlc-test
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:

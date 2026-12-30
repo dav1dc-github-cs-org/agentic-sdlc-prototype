@@ -30,7 +30,7 @@ flowchart TD
   scans --> security[Independent security agent]
   security --> testing[Independent testing agent]
   testing -->|Tests changed| scans
-  testing -->|No changes| validation[Check coverage hints, execute tests, and compare coverage]
+  testing -->|No changes| validation[Check coverage hints, execute sandboxed tests, and compare coverage]
   security -->|Tests already prepared| validation
   validation --> documentation[Documentation agent]
   documentation -->|Docs changed| scans
@@ -226,7 +226,9 @@ build. Tests use local fixtures and mocked GitHub responses, not live writes.
 Ordinary CI also runs `CI / CodeQL` with the same security-extended findings
 policy as SDLC. Local `npm run verify` does not run CodeQL.
 Some negative fixtures deliberately run failing child tests; the outer test
-runner must still finish successfully.
+runner must still finish successfully. Locally, the test validator runs tests
+without the test sandbox. A fake `sudo` lets the fixtures exercise the sandbox
+path, and only a GitHub-hosted run tests the systemd isolation itself.
 
 The agent workflow is compiled with GitHub CLI and the pinned extension:
 
@@ -252,6 +254,7 @@ compiler upgrades require deliberate review and validation.
 | [GitHub adapter](src/github.ts) | Compare-and-swap state, task links, authenticated run discovery, restricted publishing |
 | [Worker](src/worker.ts) | Validate registered jobs and package bounded proposals |
 | [Validation](src/validate.ts) | Actual tests, coverage comparison, coverage-ignore hint check, baseline coverage measurement, scanner-result enforcement, proven-failure diagnostics |
+| [Sandbox](src/sandbox.ts) | Test runs as an unprivileged user in a probed, read-only systemd unit, and safe collection of their output |
 | [Policy](.github/sdlc/policy.json) | File restrictions, test discovery, thresholds, and execution budgets |
 | [Targets](src/targets.ts) | Foreign target registry, binding checks, and target-qualified run identity |
 | [Reconcile](src/reconcile.ts) | Issue and target selection, per-target failure isolation, stale-run rejection |
@@ -420,9 +423,13 @@ issue when the PR merges.
 - Coverage must reach 80% lines and 70% branches, with no drop from the baseline.
  Coverage is a minimum signal, not a substitute for meaningful assertions.
  A coverage-ignore hint that hides a line that the baseline does not hide, or
- that moves without the code around it, fails validation, and so does a test
- that changes or deletes a measured source file. The gate does not isolate the
- tests, which can change any file or output of their job, so review the tests.
+ that moves without the code around it, fails validation. The tests run in a
+ [test sandbox](docs/architecture.md#test-sandbox) as an unprivileged user,
+ with a read-only checkout and only loopback networking. Systemd limits each
+ isolation probe to 2 minutes and each test suite to 10 minutes. Tests cannot
+ change a measured file or the gate's tools. They can affect job outputs only
+ through the test report. Code in a test process can still change its own
+ coverage counts, so review the tests.
  Agents receive these gate rules, and the baseline percentages when
  a baseline preflight measured them, as context only; `validate` measures again.
 - Existing baseline test files and automation policy are immutable to agents.

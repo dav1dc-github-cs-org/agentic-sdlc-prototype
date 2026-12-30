@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { blockerSchema, policySchema } from '../src/contracts.ts';
-import { alignLines, coverageFailures, hiddenLines, relocatedLines, runTestSuite, ScannerFailure, validateAudit, validateCoverage,
-  validateHiddenLines, validateSarif, validateSecrets, validateTests } from '../src/validate.ts';
+import { alignLines, coverageFailures, hiddenLines, relocatedLines, replay, runTestSuite, ScannerFailure, validateAudit,
+  validateCoverage, validateHiddenLines, validateSarif, validateSecrets, validateTests } from '../src/validate.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const coverage = (lines: number, branches: number) => ({ total: { lines: { pct: lines }, branches: { pct: branches } } });
@@ -396,7 +396,7 @@ test('a test timeout or a test process that a signal stopped is not a proven can
       'test/slow.test.ts': 'import test from "node:test";\ntest("slow work", { timeout: 100 }, async () => {\n' +
         '  await new Promise(resolve => setTimeout(resolve, 1000));\n});\n',
       'test/stopped.test.ts': 'import test from "node:test";\ntest("stopped work", () => { process.kill(process.pid, "SIGKILL"); });\n' };
-    // c8 itself exits normally with status 1, so only the TAP records show that no assertion failed.
+    // The test runner itself exits normally with status 1, so only the TAP records show that no assertion failed.
     const unclassified = failure(() => runTestSuite(project(join(directory, 'unproven'), unproven), policy,
       join(directory, 'unproven-reports'), true));
     assert.ok(!(unclassified instanceof ScannerFailure));
@@ -410,6 +410,50 @@ test('a test timeout or a test process that a signal stopped is not a proven can
     assert.deepEqual(mixed.blocker.diagnostics.map(item => item.message.replace(/:3:\d+:/, ':3:')),
       ['Test "wrong" failed at test/wrong.test.ts:3: Expected values to be strictly equal: 1 !== 2']);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+// As the Actions runner does, reads a command from any line after leading spaces, and pauses all commands until the
+// token of stop-commands. The runner shares that pause between its stdout and stderr readers.
+function workflowCommands(output: string): string[] {
+  let token: string | undefined;
+  return output.split('\n').map(line => line.trimStart()).flatMap(line => {
+    const name = /^::([^\s:]+)[^:]*::/.exec(line)?.[1];
+    if (name === undefined) return [];
+    if (token !== undefined) {
+      if (name === token) token = undefined;
+      return [];
+    }
+    if (name === 'stop-commands') token = line.slice(17);
+    return name === 'stop-commands' ? [] : [line];
+  });
+}
+
+test('candidate output cannot issue workflow commands that set or mask the job outputs', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-commands-'));
+  const forged = ['::set-output name=blocker::{"category":"candidate_defect"}', '  ::add-mask::candidate_defect'];
+  const [stdout, stderr] = [process.stdout.write, process.stderr.write];
+  const written = { stdout: '', stderr: '' };
+  process.stdout.write = (chunk: string | Uint8Array) => { written.stdout += String(chunk); return true; };
+  process.stderr.write = (chunk: string | Uint8Array) => { written.stderr += String(chunk); return true; };
+  try {
+    // A child that writes commands on both streams; the runner could read stderr lines before stdout lines.
+    replay({ stdout: `${forged[0]}\n`, stderr: forged[1]! });
+    replay({ stdout: '', stderr: '' });
+    const writes = 'import { writeSync } from "node:fs"; import test from "node:test";\n' +
+      `test("commands", () => { console.log(${JSON.stringify(forged[0])}); writeSync(2, ${JSON.stringify(`${forged[1]}\n`)}); });\n`;
+    runTestSuite(project(directory, { ...baselineFiles, 'test/commands.test.ts': writes }), policy, join(directory, 'reports'));
+  } finally {
+    [process.stdout.write, process.stderr.write] = [stdout, stderr];
+    rmSync(directory, { recursive: true, force: true });
+  }
+  assert.equal(written.stderr, '');
+  // The output stays in the log: once from the direct replay and once from the fixture run.
+  assert.ok(forged.every(line => written.stdout.split(line.trimStart()).length - 1 >= 2), written.stdout);
+  assert.deepEqual(workflowCommands(written.stdout), []);
+  // Each replay has its own token, which the child cannot know because it is made after the child exits.
+  const tokens = [...written.stdout.matchAll(/^::stop-commands::(.+)$/gm)].map(match => match[1]);
+  assert.ok(tokens.length >= 3 && new Set(tokens).size === tokens.length);
+  assert.deepEqual(workflowCommands(`${forged.join('\n')}\n`), forged.map(line => line.trimStart()));
 });
 
 test('coverage diagnostics name the gaps that the candidate added before older gaps', () => {
@@ -733,5 +777,258 @@ test('the baseline entry point measures only the baseline and outputs its number
     assert.equal(result.status, 0, result.stderr);
     assert.equal(readFileSync(output, 'utf8'), 'coverage={"lines":100,"branches":100}\n');
     assert.match(result.stdout, /^Baseline coverage: lines 100%, branches 100%$/m);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+// Emulates sudo with systemd-run, systemctl, useradd, install, and chmod. While a unit runs, it removes write permission
+// from each bound checkout, as the read-only bind does; only a live run on a GitHub-hosted runner tests the kernel boundary.
+// All processes here have one owner, so the owner read bit stands for the access of the runner: after a unit ends, a file
+// that others cannot read, such as V8 coverage with mode 0600, becomes unreadable. A failed unit stays loaded with its
+// result until reset-failed, as without --collect.
+const fakeSudoSource = String.raw`
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'sudo.json'), 'utf8'));
+const args = process.argv.slice(2);
+fs.appendFileSync(config.log, JSON.stringify(args) + '\n');
+if (args[0] !== '-n') process.exit(97);
+const user = args[1] === '-u' ? args[2] : undefined;
+const [command, ...rest] = args.slice(user === undefined ? 1 : 3);
+const name = path.basename(command);
+const records = path.join(path.dirname(config.log), 'units');
+const walk = (target, change) => {
+  const stat = fs.lstatSync(target);
+  if (stat.isSymbolicLink()) return;
+  change(target, stat);
+  if (stat.isDirectory()) for (const entry of fs.readdirSync(target)) walk(path.join(target, entry), change);
+};
+if (name === 'chmod') {
+  if (user !== 'sdlc-test' || rest.slice(0, 3).join(' ') !== '-R go+rX --') process.exit(96);
+  for (const target of rest.slice(3)) walk(target, (file, stat) => fs.chmodSync(file, stat.mode | (stat.isDirectory() ? 0o555 : 0o444)));
+  process.exit(0);
+}
+if (user !== undefined) process.exit(95);
+if (name === 'useradd') process.exit(config.useradd ?? 0);
+if (name === 'systemctl') {
+  const record = path.join(records, rest[rest.length - 1]);
+  if (rest[0] === 'show') process.stdout.write(fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : 'Result=success\nExecMainCode=0\nExecMainStatus=0\n');
+  if (rest[0] === 'reset-failed') fs.rmSync(record, { force: true });
+  process.exit(0);
+}
+if (name === 'install') {
+  const operands = [];
+  for (let index = 0; index < rest.length; index += 1) {
+    if (['-m', '-o', '-g'].includes(rest[index])) index += 1;
+    else if (rest[index] !== '-d') operands.push(rest[index]);
+  }
+  if (rest.includes('-d')) for (const directory of operands) fs.mkdirSync(directory, { recursive: true });
+  else fs.copyFileSync(operands[0], operands[1]);
+  process.exit(0);
+}
+if (name !== 'systemd-run') process.exit(98);
+const end = rest.indexOf('--');
+const options = rest.slice(0, end);
+const [program, ...programArgs] = rest.slice(end + 1);
+const env = {};
+const bound = [];
+const writable = [];
+let cwd;
+let unit;
+for (let index = 0; index < options.length; index += 1) {
+  const option = options[index];
+  if (option.startsWith('--setenv=')) {
+    const pair = option.slice(9);
+    env[pair.slice(0, pair.indexOf('='))] = pair.slice(pair.indexOf('=') + 1);
+  } else if (option.startsWith('--working-directory=')) cwd = option.slice(20);
+  else if (option.startsWith('--unit=')) unit = option.slice(7) + '.service';
+  else if (option === '--property' && options[index + 1].startsWith('BindReadOnlyPaths=')) bound.push(...options[index + 1].slice(18).split(' '));
+  else if (option === '--property' && options[index + 1].startsWith('ReadWritePaths=')) writable.push(...options[index + 1].slice(15).split(' '));
+}
+const probe = programArgs[1] === 'probe';
+if (probe && config.probe === 'pass') process.exit(0);
+const mode = (target, writable) => {
+  const stat = fs.lstatSync(target);
+  if (stat.isSymbolicLink()) return;
+  if (!stat.isDirectory()) return fs.chmodSync(target, writable ? 0o644 : 0o444);
+  if (writable) fs.chmodSync(target, 0o755);
+  for (const entry of fs.readdirSync(target)) mode(path.join(target, entry), writable);
+  if (!writable) fs.chmodSync(target, 0o555);
+};
+if (config.readOnly) for (const target of bound) mode(target, false);
+const result = spawnSync(program, programArgs, { cwd, env, stdio: 'inherit' });
+if (config.readOnly) for (const target of bound) mode(target, true);
+for (const target of writable) {
+  walk(target, (file, stat) => { if (stat.isFile() && !(stat.mode & 0o004)) fs.chmodSync(file, stat.mode & ~0o400); });
+}
+const status = !probe && config.exit !== undefined ? config.exit : result.status ?? 255;
+if (status !== 0) {
+  fs.mkdirSync(records, { recursive: true });
+  fs.writeFileSync(path.join(records, unit), !probe && config.show !== undefined ? config.show : status === 255 ?
+    'Result=signal\nExecMainCode=2\nExecMainStatus=9\n' : 'Result=exit-code\nExecMainCode=1\nExecMainStatus=' + status + '\n');
+}
+process.exit(status);
+`;
+
+function fakeSudo(directory: string,
+  config: { probe: 'pass' | 'real'; readOnly?: boolean; exit?: number; show?: string; useradd?: number }) {
+  const bin = join(directory, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const log = join(directory, 'sudo.log');
+  writeFileSync(log, '');
+  writeFileSync(join(bin, 'sudo.json'), JSON.stringify({ ...config, log }));
+  writeFileSync(join(bin, 'sudo'), `#!${process.execPath}\n${fakeSudoSource}`);
+  chmodSync(join(bin, 'sudo'), 0o755);
+  return { sandbox: { user: 'sdlc-test', root: join(directory, 'root'), sudo: join(bin, 'sudo') },
+    calls: () => readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as string[]) };
+}
+const units = (calls: string[][]) => calls.flatMap((call, index) => call[1] === '/usr/bin/systemd-run' ? [{ call, index }] : []);
+
+test('limit 4: a sandboxed suite runs only node --test as the test user after a probe, without control tools, and stops each unit', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-sandbox-'));
+  try {
+    const { sandbox, calls } = fakeSudo(directory, { probe: 'pass', readOnly: true, useradd: 9 });
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    const candidate = project(join(directory, 'candidate'), baselineFiles);
+    const measured = validateTests(candidate, baseline, policy, join(directory, 'reports'), sandbox);
+    assert.deepEqual([measured.total.lines.pct, measured.total.branches.pct], [100, 100]);
+    const log = calls();
+    assert.deepEqual(log.filter(call => call[1] === '/usr/sbin/useradd'), [['-n', '/usr/sbin/useradd', '--system', '--user-group',
+      '--no-create-home', '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin', 'sdlc-test']]);
+    const started = units(log);
+    assert.equal(started.length, 4);
+    // Every suite passed, so no unit result was read.
+    assert.ok(log.every(call => call[2] !== 'show'));
+    for (const [position, { call, index }] of started.entries()) {
+      const unit = call.find(argument => argument.startsWith('--unit='))!.slice(7);
+      assert.match(unit, position % 2 ? /^sdlc-tests-/ : /^sdlc-probe-/);
+      assert.ok(call.includes(position % 2 ? 'RuntimeMaxSec=600s' : 'RuntimeMaxSec=120s'), unit);
+      assert.ok(!call.includes('--collect'), unit);
+      assert.ok(call.includes('--uid=sdlc-test') && call.includes(`BindReadOnlyPaths=${realpathSync(position < 2 ? baseline : candidate)}`));
+      const writable = call.find(argument => argument.startsWith('ReadWritePaths='))!.slice(15).split(' ');
+      assert.ok(writable.length === 2 && writable.every(path => path.startsWith(`${sandbox.root}/`)));
+      // After the unit stops, the test user, not root, makes its own outputs readable to the runner.
+      assert.deepEqual(log.slice(index + 1, index + (position % 2 ? 4 : 3)), [['-n', '/usr/bin/systemctl', 'stop', `${unit}.service`],
+        ['-n', '/usr/bin/systemctl', 'reset-failed', `${unit}.service`],
+        ...position % 2 ? [['-n', '-u', 'sdlc-test', '/usr/bin/chmod', '-R', 'go+rX', '--', ...writable]] : []]);
+      const command = call.slice(call.indexOf('--') + 1);
+      const names = call.filter(argument => argument.startsWith('--setenv=')).map(argument => argument.slice(9, argument.indexOf('=', 9)));
+      if (position % 2) {
+        assert.deepEqual(command.slice(0, 2), [process.execPath, '--test']);
+        assert.deepEqual(names, [...process.env.CI ? ['CI'] : [], 'HOME', 'NODE_V8_COVERAGE', 'PATH', 'TMPDIR']);
+        // c8, the compiler, and the control checkout stay outside every unit that runs tests.
+        assert.ok(call.every(argument => !argument.includes(resolve('.')) && !/node_modules|\/c8\/|typescript/.test(argument)));
+      } else {
+        assert.deepEqual(command.slice(0, 3), [process.execPath, join(sandbox.root, 'sandbox-probe.ts'), 'probe']);
+        assert.ok(!names.includes('NODE_V8_COVERAGE'));
+        assert.ok(JSON.parse(command[3]!).hidden.includes(resolve('.')));
+      }
+    }
+    for (const suite of ['baseline', 'candidate']) {
+      const raw = readdirSync(join(directory, 'reports', suite, 'raw'));
+      assert.ok(raw.length > 0 && raw.every(name => /^coverage-\d+-\d+-\d+\.json$/.test(name)));
+      assert.ok(existsSync(join(directory, 'reports', suite, 'tests.tap')));
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('limits 1 and 2: in the sandbox, a test cannot change, delete, or add a measured file', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-sandbox-writes-'));
+  try {
+    const { sandbox } = fakeSudo(directory, { probe: 'pass', readOnly: true });
+    const writes = 'import assert from "node:assert/strict"; import { appendFileSync, rmSync, writeFileSync } from "node:fs"; ' +
+      'import test from "node:test";\ntest("the checkout is read-only", () => {\n  const denied = { code: /^(EACCES|EPERM|EROFS)$/ };\n' +
+      '  assert.throws(() => appendFileSync(new URL("../src/text/cut.ts", import.meta.url), "/* c8 ignore next */\\n"), denied);\n' +
+      '  assert.throws(() => rmSync(new URL("../src/text/cut.ts", import.meta.url)), denied);\n' +
+      '  assert.throws(() => writeFileSync(new URL("../src/added.ts", import.meta.url), "/* c8 ignore next */\\n"), denied);\n});\n';
+    const files = { ...baselineFiles, 'test/write.test.ts': writes };
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    const candidate = project(join(directory, 'candidate'), files);
+    const measured = validateTests(candidate, baseline, policy, join(directory, 'reports'), sandbox);
+    assert.deepEqual([measured.total.lines.pct, measured.total.branches.pct], [100, 100]);
+    assert.equal(readFileSync(join(candidate, 'src/text/cut.ts'), 'utf8'), baselineFiles['src/text/cut.ts']);
+    assert.equal(existsSync(join(candidate, 'src/added.ts')), false);
+    // Without the sandbox, the same writes succeed, so the test fails.
+    const unsandboxed = failure(() => validateTests(project(join(directory, 'plain'), files), baseline, policy, join(directory, 'plain-reports')));
+    assert.ok(unsandboxed instanceof ScannerFailure);
+    assert.match(unsandboxed.message, /^Candidate tests failed: 1 failing test\n/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('limit 3: raw coverage data is collected without links, but in-process code can still forge counts for a measured file', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-sandbox-raw-'));
+  try {
+    const { sandbox } = fakeSudo(directory, { probe: 'pass', readOnly: true });
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    const linked = failure(() => validateTests(project(join(directory, 'linked'), { ...baselineFiles,
+      'test/link.test.ts': 'import { symlinkSync } from "node:fs"; import { join } from "node:path";\n' +
+        `symlinkSync(${JSON.stringify(join(directory, 'secret.json'))}, join(process.env.NODE_V8_COVERAGE, "coverage-1-1-1.json"));\n` }),
+    baseline, policy, join(directory, 'linked-reports'), sandbox));
+    assert.ok(linked instanceof Error && !(linked instanceof ScannerFailure));
+    assert.equal(linked.message, 'The raw coverage directory has an unexpected entry: "coverage-1-1-1.json"');
+    // The residual: V8 writes coverage inside the test process, so code there can raise the counts of a measured file
+    // that it loaded. The uncovered fallback branch then counts as covered.
+    const forge = 'import { readdirSync, readFileSync, writeFileSync } from "node:fs"; import { join } from "node:path"; ' +
+      'import test from "node:test"; import v8 from "node:v8"; import { cut } from "../src/text/cut.ts";\n' +
+      'test("forges", () => {\n  cut("ab", 5);\n  v8.takeCoverage();\n  const directory = process.env.NODE_V8_COVERAGE;\n' +
+      '  for (const name of readdirSync(directory)) {\n    const data = JSON.parse(readFileSync(join(directory, name), "utf8"));\n' +
+      '    for (const script of data.result) if (script.url.endsWith("/src/text/cut.ts")) {\n' +
+      '      for (const block of script.functions) for (const range of block.ranges) range.count = 1;\n    }\n' +
+      '    writeFileSync(join(directory, name), JSON.stringify(data));\n  }\n});\n';
+    const forged = validateTests(project(join(directory, 'forged'), { ...unreachable, 'test/forge.test.ts': forge }), baseline, policy,
+      join(directory, 'forged-reports'), sandbox);
+    assert.equal(forged.total.branches.pct, 100);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a sandbox that fails its probe or its setup runs no test, and an abnormal unit result is not a proven candidate defect', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-sandbox-probe-'));
+  try {
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    const weak = fakeSudo(join(directory, 'weak'), { probe: 'real' });
+    const probed = failure(() => validateTests(baseline, baseline, policy, join(directory, 'weak-reports'), weak.sandbox));
+    assert.ok(probed instanceof Error && !(probed instanceof ScannerFailure));
+    assert.match(probed.message, /^Baseline tests failed before the candidate ran: The test sandbox failed its isolation probe: The test sandbox is weaker than required: runs as /);
+    assert.equal(units(weak.calls()).length, 1);
+    const denied = fakeSudo(join(directory, 'denied'), { probe: 'pass', useradd: 1 });
+    assert.throws(() => runTestSuite(baseline, policy, join(directory, 'denied-reports'), true, denied.sandbox),
+      /^Error: Test sandbox setup failed: \/usr\/sbin\/useradd exited with 1: $/);
+    assert.equal(units(denied.calls()).length, 0);
+    const failing = project(join(directory, 'failing'), { ...baselineFiles,
+      'test/wrong.test.ts': 'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("wrong", () => assert.equal(1, 2));\n' });
+    const ordinary = failure(() => runTestSuite(failing, policy, join(directory, 'ordinary'), true, fakeSudo(join(directory, 'ordinary'),
+      { probe: 'pass' }).sandbox));
+    assert.ok(ordinary instanceof ScannerFailure);
+    // systemd-run exits with 255 after a signal, and with 1 after a core dump, an OOM kill, or a timeout, as after a failing
+    // test. Only the unit result from systemd separates them, so the same TAP records prove nothing.
+    for (const [name, exit, show] of [['signal', 255, undefined], ['core-dump', 1, 'Result=core-dump\nExecMainCode=3\nExecMainStatus=11\n'],
+      ['oom-kill', 1, 'Result=oom-kill\nExecMainCode=2\nExecMainStatus=9\n'],
+      ['timeout', 1, 'Result=timeout\nExecMainCode=2\nExecMainStatus=15\n']] as const) {
+      const abnormal = fakeSudo(join(directory, name), { probe: 'pass', exit, ...show ? { show } : {} });
+      const stopped = failure(() => runTestSuite(failing, policy, join(directory, `${name}-reports`), true, abnormal.sandbox));
+      assert.ok(stopped instanceof Error && !(stopped instanceof ScannerFailure), name);
+      assert.equal(stopped.message, 'Typecheck or test execution failed');
+      const tests = units(abnormal.calls()).at(-1)!;
+      const unit = `${tests.call.find(argument => argument.startsWith('--unit='))!.slice(7)}.service`;
+      assert.deepEqual(abnormal.calls().slice(tests.index + 1, tests.index + 3).map(call => call.slice(2, 3).concat(call.at(-1)!)),
+        [['show', unit], ['stop', unit]], name);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the entry points use the sandbox that the workflow configures', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-sandbox-entry-'));
+  const output = join(directory, 'github-output.txt');
+  try {
+    const { sandbox, calls } = fakeSudo(directory, { probe: 'pass', readOnly: true });
+    const baseline = project(join(directory, 'baseline'), baselineFiles);
+    writeFileSync(output, '');
+    const result = spawnSync(process.execPath, [resolve('src/validate.ts'), 'baseline', baseline], { encoding: 'utf8', env: { ...process.env,
+      GITHUB_OUTPUT: output, SDLC_COVERAGE_DIR: join(directory, 'reports'), SDLC_TEST_USER: sandbox.user, SDLC_TEST_ROOT: sandbox.root,
+      SDLC_TEST_SUDO: sandbox.sudo } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'coverage={"lines":100,"branches":100}\n');
+    assert.deepEqual(units(calls()).map(({ call }) => call.find(arg => arg.startsWith('RuntimeMaxSec='))),
+      ['RuntimeMaxSec=120s', 'RuntimeMaxSec=600s']);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
