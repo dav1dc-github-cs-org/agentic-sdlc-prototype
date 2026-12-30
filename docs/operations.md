@@ -292,6 +292,9 @@ another path is part of its result, so review it like other code; see
 [Trust Boundaries and Scope](architecture.md#trust-boundaries-and-scope). Docker
 is not a local development requirement. Do not run untrusted candidate tests
 on a persistent runner with organization credentials or access to production.
+The [test sandbox](architecture.md#test-sandbox) needs a GitHub-hosted Linux
+runner with systemd 254 or newer and passwordless `sudo`; `ubuntu-latest`
+provides both.
 
 ### sdlc-reader
 
@@ -535,14 +538,20 @@ source and existing baseline tests are protected.
 5. Approve the current version with a new `/sdlc approve vN` comment.
 6. Observe native sub-issues, sequential coding, scans, security review, testing,
    coverage comparison, and independent review.
-7. Confirm no feature PR exists before all gates pass.
-8. Inspect the final PR's plan hash, current-commit evidence, advisory review,
+7. In the `validate` run of `SDLC Checks`, open the `tests` job. Confirm that
+   its validator step shows `The test sandbox passed its isolation probe` before
+   the baseline suite and before the candidate suite.
+8. Confirm no feature PR exists before all gates pass.
+9. Inspect the final PR's plan hash, current-commit evidence, advisory review,
    and `SDLC / Complete` check. Review and merge it yourself.
-9. Confirm the epic and child tasks close after merge.
+10. Confirm the epic and child tasks close after merge.
 
 Also test pausing an in-flight job and a deliberately failing test on a disposable
-pilot. Do not treat local mocks as evidence that live credentials, billing,
-network policies, CodeQL licensing, or Copilot behavior work in your organization.
+pilot. On the same pilot, a test that writes a file in its checkout must fail
+with `EROFS` or `EACCES`, and a test that connects to a public IP address must
+fail with `ENETUNREACH`. Do not treat local mocks as evidence that live
+credentials, billing, network policies, CodeQL licensing, or Copilot behavior
+work in your organization.
 
 ## Registered Targets
 
@@ -712,10 +721,16 @@ repository, so agents see the target issue only through lifecycle state.
   that hides a line that the baseline does not hide fails the gate. Hints that
   are already on the target's default branch stay allowed while they keep their
   place or move with their whole function. A test that changes
-  or deletes a file that `policy.sourcePaths` selects also fails the gate, so
-  target tests must write their data somewhere else. The gate does not isolate
-  the tests: they run as a user with passwordless `sudo`, so review target tests
-  as code that can change the gate result.
+  or deletes a file that `policy.sourcePaths` selects also fails the gate.
+- **Test sandbox:** the tests of both suites run in the
+  [test sandbox](architecture.md#test-sandbox) as the unprivileged user
+  `sdlc-test`. The whole checkout, including `node_modules`, is read-only, and
+  `HOME` and `TMPDIR` are a private `/tmp`. Only loopback is available, so a
+  target test cannot use the network. A target test that
+  writes into its checkout, for example to a fixture or a cache under
+  `node_modules`, fails with `EROFS` or `EACCES`. Write test data to
+  `os.tmpdir()`. Code in a test process can still change its own coverage
+  counts, so review target tests as code that can change the coverage result.
 - **Policy:** this repository's [policy](../.github/sdlc/policy.json) applies to
   every target, including source, test, docs, and protected path patterns,
   thresholds, and budgets. Lay the target out to match, or use a separate
@@ -1513,27 +1528,35 @@ every gate runs again.
   A `coverage.source` diagnostic names a measured file that the candidate
   tests changed or deleted after this check, for example to add a hint or to
   remove an uncovered file. Change the tests so that they leave measured files
-  unchanged. This check compares bytes after the run and does not isolate it,
-  so also review what the tests write.
+  unchanged. In the test sandbox, the checkout is read-only, so such a test
+  fails first with `EROFS` or `EACCES` in its failure text. Write test data to
+  `os.tmpdir()`.
 3. A diagnostic sets `path` only when a coding repair may change that file.
   Protected files and test files appear only in the message text. Thus a
   failing immutable test asks for a source repair, never for baseline
   maintenance.
 4. If the section is missing, inspect the linked run's validator step and the
-  `sdlc-coverage` artifact. It keeps the `lcov.info` and `tests.tap` reports of
-  both suites.
+  `sdlc-coverage` artifact. It keeps the `lcov.info` and `tests.tap` reports and
+  the collected raw coverage data of both suites. The validator wrote these
+  copies; the sandbox directories are not uploaded.
 5. A baseline failure, a timeout, a signal, or output that the validator cannot
   parse has no structured cause. Node reports a test timeout, and a test file
   that a signal stopped, as a failed test; the validator ignores those records.
   A baseline test that changes or deletes a measured file is a baseline
-  failure.
+  failure. A test sandbox that fails its probe, an unexpected entry in the raw
+  coverage directory, and exit 255 from `systemd-run` also have no structured
+  cause. A probe failure lists each property that the unit did not have; check
+  that the job runs on `ubuntu-latest` and do not weaken the unit. An
+  unexpected raw coverage entry, such as a symbolic link, means that a test
+  wrote into `NODE_V8_COVERAGE`; review that test.
   The check reports `incomplete_work`, which
   reruns the same input once and then blocks. Repair the baseline or the
   environment through a reviewed change, then continue as in
   [Blocked Scan Repairs](#blocked-scan-repairs).
-6. The tests job runs candidate code, which can write that job's outputs.
-  GitHub-hosted runners give the job user passwordless `sudo`, so candidate
-  code can also change the control tools and every other file of that job. The
+6. The tests job runs candidate code in the test sandbox. That code cannot
+  change the control tools or the job's files, or write its outputs directly.
+  It writes the TAP report that the diagnostics come from and its own raw
+  coverage data. The
   result job accepts a test blocker only when the tests job failed, and only
   for a repository-wide `candidate_defect` whose diagnostics all come from
   `tests` and whose paths a coding repair may change. Other output falls back to

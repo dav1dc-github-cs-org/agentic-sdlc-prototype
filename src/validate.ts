@@ -1,11 +1,15 @@
-import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, globSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync,
+  writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { isRepairableSourcePath, isSafePath } from './changes.ts';
 import { policySchema, type Blocker, type Policy } from './contracts.ts';
+import { collectCoverage, prepareSandbox, probeFile, readUntrusted, runSandboxed, sandboxDirectories, sandboxFromEnvironment,
+  sandboxPath, type ProbeSpec, type Sandbox } from './sandbox.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const percentage = z.number().finite().min(0).max(100);
@@ -590,8 +594,9 @@ export function validateHiddenLines(candidate: string, baseline: string, policy:
   return digests;
 }
 
-// The tests run in the checkout after the check and c8 reads the files after the tests, so a test could add a hint or
-// delete an uncovered file. Each file that the check read must keep its bytes. Files that a test adds are not checked.
+// Outside the sandbox, the tests run in the checkout after the check and c8 reads the files after the tests, so a test
+// could add a hint or delete an uncovered file. Each file that the check read must keep its bytes. In the sandbox, the
+// checkout is read-only to the tests, and this check stays as a fast first check. Files that a test adds are not checked.
 function changedSources(checkout: string, digests: Map<string, string>): { path: string; missing: boolean }[] {
   return [...digests].flatMap(([path, expected]) => {
     let actual: string | undefined;
@@ -610,7 +615,7 @@ function sourceFailure(changed: { path: string; missing: boolean }[], policy: Po
     ['Change the tests so that they do not write, move, or delete measured source files', 'Write test data to a temporary directory']);
 }
 
-export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false): Coverage {
+export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false, sandbox?: Sandbox): Coverage {
   const files = globSync(policy.testPaths, { cwd: checkout }).sort();
   if (!files.length || files.length > 1000) throw new Error('No tests discovered or test-file limit exceeded');
   // The compiler prints paths relative to the real working directory, so a symbolic link in the path must not differ.
@@ -618,42 +623,88 @@ export function runTestSuite(checkout: string, policy: Policy, reports: string, 
   mkdirSync(reports, { recursive: true });
   const environment = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'CI']
     .flatMap(name => process.env[name] === undefined ? [] : [[name, process.env[name]!]]));
-  const execute = (args: string[], classify: (stdout: string) => ScannerFailure | undefined) => {
+  const echo = (result: SpawnSyncReturns<string>) => {
+    process.stdout.write(result.stdout ?? '');
+    process.stderr.write(result.stderr ?? '');
+  };
+  // Only trusted tools run here: the compiler reads the candidate, and c8 reads the collected coverage data.
+  const execute = (args: string[], failed: string, classify?: (stdout: string) => ScannerFailure | undefined) => {
     const result = spawnSync(process.execPath, args, {
       cwd: directory, encoding: 'utf8', timeout: 600_000, maxBuffer: 64_000_000,
       env: environment,
     });
-    process.stdout.write(result.stdout ?? '');
-    process.stderr.write(result.stderr ?? '');
+    echo(result);
     if (result.error) throw new Error(`Typecheck or test execution could not complete: ${result.error.message}`);
-    // Only a normal failing exit with parsed evidence proves a candidate defect; a signal or unparsed output does not.
-    if (result.status !== 0) {
-      throw (diagnose && result.signal === null ? classify(result.stdout ?? '') : undefined) ??
-        new Error('Typecheck or test execution failed');
-    }
+    if (result.status !== 0) throw (diagnose && result.signal === null ? classify?.(result.stdout ?? '') : undefined) ?? new Error(failed);
   };
   execute([join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--pretty', 'false', '--project', join(directory, 'tsconfig.json')],
-    output => typecheckFailure(output, policy));
-  const tap = join(reports, 'tests.tap');
-  execute([join(root, 'node_modules/c8/bin/c8.js'), '--config', join(root, '.github/sdlc/coverage.json'),
-    '--reports-dir', reports, '--temp-directory', join(reports, 'raw'),
-    ...policy.sourcePaths.map(pattern => `--include=${pattern}`), process.execPath, '--test',
-    '--test-reporter=spec', '--test-reporter-destination=stdout', '--test-reporter=tap', `--test-reporter-destination=${tap}`,
-    ...files], () => {
-    let report: string;
-    try { report = readFileSync(tap, 'utf8'); } catch { return undefined; }
-    return testFailure(report, directory, policy);
-  });
+    'Typecheck or test execution failed', output => typecheckFailure(output, policy));
+  const suite = openSuite(directory, files[0]!, environment, reports, sandbox);
+  try {
+    const result = suite.run([process.execPath, '--test', '--test-reporter=spec', '--test-reporter-destination=stdout',
+      '--test-reporter=tap', `--test-reporter-destination=${join(suite.tap, 'tests.tap')}`, ...files]);
+    echo(result);
+    if (result.error) throw new Error(`Typecheck or test execution could not complete: ${result.error.message}`);
+    const report = readUntrusted(join(suite.tap, 'tests.tap'), 64 * 1024 * 1024)?.toString('utf8');
+    if (report !== undefined) writeFileSync(join(reports, 'tests.tap'), report);
+    // Only a normal failing exit with parsed evidence proves a candidate defect; a signal or unparsed output does not.
+    if (result.status !== 0) {
+      throw (diagnose && !suite.abnormal(result) && report !== undefined ? testFailure(report, directory, policy) : undefined) ??
+        new Error('Typecheck or test execution failed');
+    }
+    collectCoverage(suite.raw, join(reports, 'raw'));
+  } finally { suite.close(); }
+  execute([join(root, 'node_modules/c8/bin/c8.js'), 'report', '--config', join(root, '.github/sdlc/coverage.json'),
+    '--reports-dir', reports, '--temp-directory', join(reports, 'raw'), ...policy.sourcePaths.map(pattern => `--include=${pattern}`)],
+  'Coverage report failed');
   return coverageSchema.parse(JSON.parse(readFileSync(join(reports, 'coverage-summary.json'), 'utf8')));
 }
 
-// Candidate code runs in this job and can write its outputs, so the check result accepts only the narrow repair shape.
-export function validateTests(candidate: string, baseline: string, policy: Policy, reports: string): Coverage {
+interface Suite { raw: string; tap: string; run(command: string[]): SpawnSyncReturns<string>;
+  abnormal(result: SpawnSyncReturns<string>): boolean; close(): void }
+
+// Tests write raw V8 coverage and TAP only to these directories; c8 never runs in a test process. In the sandbox, the
+// tests run as the test user in a unit that sees the checkout read-only, after a probe in the same unit checks that.
+function openSuite(directory: string, testFile: string, environment: Record<string, string>, reports: string,
+  sandbox?: Sandbox): Suite {
+  if (!sandbox) {
+    const work = mkdtempSync(join(tmpdir(), 'sdlc-suite-'));
+    const [raw, tap] = [join(work, 'raw'), join(work, 'tap')];
+    mkdirSync(raw);
+    mkdirSync(tap);
+    return { raw, tap, abnormal: result => result.signal !== null, close: () => rmSync(work, { recursive: true, force: true }),
+      run: ([command, ...args]) => spawnSync(command!, args, { cwd: directory, encoding: 'utf8', timeout: 600_000,
+        maxBuffer: 64_000_000, env: { ...environment, NODE_V8_COVERAGE: raw } }) };
+  }
+  prepareSandbox(sandbox);
+  const { raw, tap } = sandboxDirectories(sandbox, ['raw', 'tap']) as { raw: string; tap: string };
+  const base = { PATH: sandboxPath(process.execPath), HOME: '/tmp', TMPDIR: '/tmp', ...process.env.CI ? { CI: process.env.CI } : {} };
+  const plan = (unit: string, extra: Record<string, string> = {}) => ({ unit, cwd: directory, readOnly: [directory],
+    writable: [raw, tap], environment: { ...base, ...extra } });
+  const spec: ProbeSpec = { user: sandbox.user, runner: process.getuid?.() ?? -1,
+    readOnlyFiles: [join(directory, testFile), process.execPath, probeFile(sandbox)],
+    readOnlyDirectories: [directory, dirname(process.execPath), '/usr/local/bin', '/opt', sandbox.root],
+    hidden: [root, reports], writable: [raw, tap] };
+  const probe = runSandboxed(sandbox, plan(`sdlc-probe-${randomUUID()}`),
+    [process.execPath, probeFile(sandbox), 'probe', JSON.stringify(spec)], 120_000);
+  if (probe.error || probe.status !== 0) {
+    throw new Error(`The test sandbox failed its isolation probe: ${
+      clean(`${probe.stdout ?? ''} ${probe.stderr ?? ''}`, 2000) || probe.error?.message || `exit ${probe.status}`}`);
+  }
+  process.stdout.write(probe.stdout ?? '');
+  // systemd-run exits with 255 when a signal stopped the unit's main process.
+  return { raw, tap, abnormal: result => result.signal !== null || result.status === 255, close: () => undefined,
+    run: command => runSandboxed(sandbox, plan(`sdlc-tests-${randomUUID()}`, { NODE_V8_COVERAGE: raw }), command, 600_000) };
+}
+
+// Candidate code runs in this job and writes the test report that its outputs come from, so the check result accepts
+// only the narrow repair shape.
+export function validateTests(candidate: string, baseline: string, policy: Policy, reports: string, sandbox?: Sandbox): Coverage {
   const measured = validateHiddenLines(candidate, baseline, policy);
   let before: Coverage;
   try {
     const trusted = new Map(measuredSources(baseline, policy).map(path => [path, sha256(readFileSync(join(baseline, path)))]));
-    before = runTestSuite(baseline, policy, join(reports, 'baseline'));
+    before = runTestSuite(baseline, policy, join(reports, 'baseline'), false, sandbox);
     // The candidate runs the same tests, so a baseline test that changes a measured file is not a candidate defect.
     const changed = changedSources(baseline, trusted).map(item => item.path);
     if (changed.length) {
@@ -663,7 +714,7 @@ export function validateTests(candidate: string, baseline: string, policy: Polic
   } catch (error) {
     throw new Error(`Baseline tests failed before the candidate ran: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const after = runTestSuite(candidate, policy, join(reports, 'candidate'), true);
+  const after = runTestSuite(candidate, policy, join(reports, 'candidate'), true, sandbox);
   const changed = changedSources(candidate, measured);
   if (changed.length) throw sourceFailure(changed, policy);
   const failures = coverageFailures(before, after, policy);
@@ -692,13 +743,13 @@ if (import.meta.main) {
     const baseline = resolve(process.argv[4] ?? 'baseline');
     const reports = resolve(process.env.SDLC_COVERAGE_DIR ?? '.sdlc-output/coverage');
     reportFailure(() => {
-      const after = validateTests(candidate, baseline, policy, reports);
+      const after = validateTests(candidate, baseline, policy, reports, sandboxFromEnvironment());
       console.log(`Coverage passed: lines ${after.total.lines.pct}%, branches ${after.total.branches.pct}%`);
     }, 'Test validation failed');
   } else if (command === 'baseline') {
     // Only the trusted baseline runs here. Its numbers are context for agents, never gate evidence.
     const measured = runTestSuite(resolve(process.argv[3] ?? 'baseline'), policy,
-      resolve(process.env.SDLC_COVERAGE_DIR ?? '.sdlc-output/coverage'));
+      resolve(process.env.SDLC_COVERAGE_DIR ?? '.sdlc-output/coverage'), false, sandboxFromEnvironment());
     const coverage = { lines: measured.total.lines.pct, branches: measured.total.branches.pct };
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `coverage=${JSON.stringify(coverage)}\n`);
     console.log(`Baseline coverage: lines ${coverage.lines}%, branches ${coverage.branches}%`);

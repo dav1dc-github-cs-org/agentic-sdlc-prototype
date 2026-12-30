@@ -135,8 +135,14 @@ over `policy.sourcePaths`, not the target's scripts or thresholds, so a passing
 target `npm run verify` does not prove that `validate` passes. A new
 coverage-ignore hint, such as `/* c8 ignore next */`, fails the gate; hints
 already on the default branch stay allowed. A test that changes or deletes a
-file that `policy.sourcePaths` selects also fails the gate. The gate does not
-isolate the tests, so review target tests as code that can change its result.
+file that `policy.sourcePaths` selects also fails the gate. The tests run in the
+[test sandbox](architecture.md#test-sandbox): the checkout, including
+`node_modules`, is read-only, `HOME` and `TMPDIR` are a private `/tmp`, and only
+loopback is available. Before you register a target, change each test that
+writes into the checkout or needs the network. Write test data to
+`os.tmpdir()`, and replace network calls with local fixtures or a loopback
+server. Code in a test process can still change its own coverage counts, so
+review target tests as code that can change the coverage result.
 Then review the target's own workflows against
 [Target CI](operations.md#target-ci), because pipeline pushes and pull requests
 trigger them.

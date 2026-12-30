@@ -360,8 +360,12 @@ the gate rejects a hint that hides a line that the baseline does not hide, and a
 hint that moves without the code around it. Move an existing hint only together
 with its whole function.
 Tests must not write, move, or delete a file that `policy.sourcePaths` selects;
-the gate also rejects a test run that changes one. Write test data to a
-temporary directory.
+the gate also rejects a test run that changes one. The gate runs the tests in a
+test sandbox as an unprivileged user: the whole checkout, including
+`node_modules`, is read-only, and only loopback is available. A test that writes
+into the checkout or needs the network fails there, even when it passes in your
+workspace. Write test data to `os.tmpdir()`, and replace network calls with
+local fixtures or a loopback server.
 Research states these rules in the plan's verification approach. A test job that
 finds a new branch that no test can reach reports `changes_requested` with a
 `candidate_defect` blocker that names the file and the line.

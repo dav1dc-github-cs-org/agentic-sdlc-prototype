@@ -246,7 +246,8 @@ function checks(): void {
   if (stage === 'integrate' && !failed.length && !/^[a-f0-9]{64}$/.test(integrationHash ?? '')) {
     failed.push(target && results.source?.outputs?.blocker ? 'integration' : 'integration_receipt');
   }
-  // The tests job runs candidate code, which can write that job's outputs; only an ordinary failure may report through them.
+  // The tests job runs candidate code, which writes the test report that the job's outputs parse; only an ordinary failure
+  // may report through them.
   // A security finding waits for a maintainer, so it precedes a CodeQL repair of a candidate that must change anyway.
   const reporters: Reporter[] = [];
   if (stage === 'scan' && results.security?.result === 'failure') reporters.push('security');

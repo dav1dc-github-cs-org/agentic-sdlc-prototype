@@ -58,7 +58,7 @@ flowchart TD
     subgraph ArchExecution["Separate hosted worker jobs"]
       ArchBudget["Validate and snapshot repository AI credit limit"]
         ArchAgent["Fresh Copilot role worker in sdlc-agent"]
-        ArchChecks["Scanner, test, and integration jobs without App credentials"]
+        ArchChecks["Scanner, sandboxed test, and integration jobs without App credentials"]
         ArchInference["Copilot inference service"]
         ArchContext["Repository and allowlisted documentation"]
     end
@@ -186,7 +186,7 @@ flowchart TD
         ProcTest["testing: add or evaluate independent tests"]
         ProcTestChanges["Testing agent proposed file changes"]
         ProcPublishTests["Publish tests and invalidate older evidence"]
-        ProcValidate["validating: compare coverage-ignore hints, execute tests, check measured files, and measure coverage"]
+        ProcValidate["validating: compare coverage-ignore hints, execute tests in the test sandbox, check measured files, and measure coverage"]
         ProcDocument["documenting: reconcile docs with verified behaviour"]
         ProcDocChanges["Documentation agent proposed file changes"]
         ProcReview["reviewing: assess full feature and evidence"]
@@ -608,12 +608,13 @@ flowchart TD
         GateAudit["npm dependency audit against lockfile"]
         GateSecrets["Checksum-pinned Gitleaks with trusted config"]
     end
-    GateMeasure["Optional job: measure probed baseline coverage for agents"]
+    GateMeasure["Optional job: measure probed baseline coverage for agents in the test sandbox"]
     subgraph GateTests["validate stage: one required test job"]
         GateInstall["Install dependencies with scripts disabled"]
         GateHints["Compare coverage-ignore hints with baseline and record file digests before any code runs"]
-        GateBaseline["Typecheck and execute baseline tests, then confirm their measured files are unchanged"]
-        GateCandidate["Typecheck and execute candidate tests"]
+        GateProbe["Before each suite, probe the test sandbox: unprivileged user, read-only checkout, hidden control files, no network"]
+        GateBaseline["Typecheck, run baseline tests in the sandbox, report their coverage as the trusted user, and confirm their measured files are unchanged"]
+        GateCandidate["Typecheck, run candidate tests in the sandbox, and report their coverage as the trusted user"]
         GateSources["Confirm each measured file keeps the bytes that the hint check read"]
         GateCoverage["Compare measured coverage to fixed policy"]
     end
@@ -635,8 +636,9 @@ flowchart TD
     GateAudit -->|"Audit fails with any advisory diagnostics; secret step is skipped"| GateResult
     GateStage -->|"Baseline preflight only"| GateMeasure
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
-    GateStage -->|"validate"| GateInstall --> GateHints --> GateBaseline
+    GateStage -->|"validate"| GateInstall --> GateHints --> GateProbe --> GateBaseline
     GateHints -->|"Failure with each new or moved hidden line"| GateResult
+    GateProbe -->|"Probe failure with no structured cause"| GateResult
     GateBaseline --> GateCandidate --> GateSources --> GateCoverage
     GateSources -->|"Failure with each changed or missing file"| GateResult
     GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
@@ -677,14 +679,16 @@ The current checks include:
   configuration. Findings block the gate; source-controlled ignore files and
   inline allow comments cannot suppress them in this workflow.
 - **Tests:** baseline and candidate dependencies are installed without npm
-  lifecycle scripts. A trusted runner invokes TypeScript and Node tests with
-  c8, using test and source patterns from policy.
+  lifecycle scripts. The trusted runner user runs the TypeScript typecheck. The
+  tests run with Node's test runner in the [test sandbox](#test-sandbox), and
+  the trusted user then runs `c8 report` over their raw coverage data. Test and
+  source patterns come from policy.
 - **Coverage:** at least 80% lines and 70% branches, with no permitted drop from
   the baseline. Missing tests or invalid coverage data fail validation. A
   coverage-ignore hint that hides a line that the baseline does not hide, or
   that moves without the code around it, fails validation before any code runs.
-  A test that changes or deletes a measured file fails validation after the
-  tests run.
+  A test cannot change, delete, or add a measured file in the test sandbox,
+  and a measured file with other bytes after the tests fails validation.
 
 On SARIF validation failure, the validator emits JSON-encoded diagnostics through
 a job output. Blocking findings include at most ten rule IDs, source locations,
@@ -736,14 +740,18 @@ the baseline already had. A diagnostic names a path only when a coding repair
 may change that file, so a failing immutable test asks for a source repair and
 never for baseline maintenance. A baseline failure, timeout, signal, or unparsed
 output has no structured cause. This includes a test timeout and a test file
-that a signal stopped, which Node reports as failed tests in a run that c8 ends
-normally. The tests job runs candidate code, which can
-write that job's outputs. The result job therefore accepts its blocker only when
-the tests job failed, not when it was cancelled or skipped. The blocker must
+that a signal stopped, which Node reports as failed tests in a run that the
+test runner ends normally. It also includes exit 255 from `systemd-run`, which
+means that a signal stopped the test runner in the sandbox. The tests job runs
+candidate code in the test sandbox. That code cannot write the job's outputs,
+but it writes the TAP report that the diagnostics come from. The result job
+therefore accepts its blocker only when the tests job failed, not when it was
+cancelled or skipped. The blocker must
 also be a repository-wide `candidate_defect` with only `tests` diagnostics and
 repairable paths. The result job labels the text as untrusted check data. Other
 output keeps the generic failed-job blocker. The `sdlc-coverage` artifact keeps
-each suite's `lcov.info` and `tests.tap` reports.
+each suite's `lcov.info` and `tests.tap` reports and the collected raw coverage
+data.
 
 Before the test validator runs any code, it compares coverage-ignore hints. It
 reads each file that `policy.sourcePaths` selects in the candidate and in the
@@ -787,21 +795,15 @@ hidden line that fails. It sets `path` and
 `line` to the first one only when a coding repair may change that file. The
 validator reads the
 files before candidate code runs and keeps the SHA-256 digest of each one. The
-tests run in the same checkout, and c8 reads the files after the tests, so a
-test could add a hint or delete an uncovered file after the check. After the
-candidate tests, a file that has different bytes or is missing is a
+tests run in the same checkout, and c8 reads the files after the tests. After
+the candidate tests, a file that has different bytes or is missing is a
 `candidate_defect` with a `coverage.source` diagnostic, which sets `path` only
 when a coding repair may change that file. The baseline suite gets the same
 check, because the candidate runs every baseline test: a baseline test that
-changes a measured file is a baseline failure, not a candidate defect. This
-check compares bytes after the run; it does not isolate the run. Candidate code
-can still restore a file before the check reads it, add a file that a pattern
-selects, or write the raw coverage data of c8. It can also change the control
-checkout, including the c8 and TypeScript modules that the gate starts.
-GitHub-hosted runners give the job user passwordless `sudo` and Docker, so
-candidate code can change any file or output of the tests job. So the test gate
-does not stop tests that attack it, and human review of the tests stays
-necessary. Issue #52 tracks a test run against a read-only snapshot. The
+changes a measured file is a baseline failure, not a candidate defect. In the
+workflow, the [test sandbox](#test-sandbox) makes the checkout read-only to the
+tests, so this check is a fast first check. Without the sandbox, as in a local
+run, this check compares bytes after the run and does not isolate the run. The
 selection includes dot directories, the contents of a directory
 whose name matches a pattern, and links to files, a superset of the files that
 c8 can measure. It skips `node_modules`, which c8 never measures. A file that
@@ -810,9 +812,9 @@ not checked.
 
 A baseline preflight also measures baseline coverage for agents. The
 `coverage` job runs only the probed baseline at `scan_sha`, with no credential,
-under the trusted c8 configuration. It outputs the line and branch
-percentages. The result job copies them into the report only when that job
-succeeded and every required scan job passed. The controller accepts them only
+in the test sandbox, under the trusted c8 configuration. It outputs the line
+and branch percentages. The result job copies them into the report only when
+that job succeeded and every required scan job passed. The controller accepts them only
 from a registered baseline preflight and stores them with the probed base SHA
 and the job's trusted revision. A worker adds them to `capabilities.coverage`
 only while both still match. The controller keeps them when it adopts a
@@ -821,8 +823,8 @@ A new base, such as after an amendment integration, and the new trusted
 revision of `/sdlc amend` remove them. Intake, approval against a moved base,
 and `/sdlc revise` run a baseline preflight that measures them again. The
 numbers are context, never gate evidence: the `validate` stage
-measures both suites again. Baseline code can write the job's output, so a
-forged value can only mislead an agent.
+measures both suites again. Baseline code can change its raw coverage data, so
+a forged value can only mislead an agent.
 
 The security and final review agents assess the complete integrated diff and
 available evidence. They are advisory assessments with limited tool access,
@@ -862,6 +864,80 @@ Checkpoints from failed workflows are untrusted continuation inputs, never
 Security evidence. A successful workflow returning a structured `incomplete_work`
 blocker can continue within budget. Legacy `blocked` reports still stop normally.
 Neither path is a schema-level proof of review completeness.
+
+### Test Sandbox
+
+The `tests` job and the optional `coverage` job run each test suite in a test
+sandbox. GitHub-hosted runners give the job user passwordless `sudo`. The runner
+image also lets every user write `/opt`, which holds the Node.js tool cache,
+`/usr/local/bin`, `/usr/local/lib/node_modules`, and `/usr/share`. Thus an
+unprivileged user alone is not sufficient: it can replace a program that a
+later trusted step runs. A transient systemd unit makes the whole file system
+read-only to the tests.
+
+[Validation](../src/validate.ts) and [Sandbox](../src/sandbox.ts) do these
+steps:
+
+1. Create the system user `sdlc-test` with `useradd`. It has no password, home
+   directory, or login shell. It is in no group other than its own, so it is
+   not in the `sudo` or `docker` group.
+2. Create the root-owned directory `/srv/sdlc-test` with a root-owned copy of
+   the probe. For each suite, create two directories in it that only the test
+   user can write: one for raw V8 coverage and one for the TAP report.
+3. Run the probe as the test user with `sudo systemd-run`, in a unit with the
+   same settings as the tests. The probe fails closed when the unit runs as
+   another user, has a capability, can gain privileges, or is in another group.
+   It also fails when the unit has a network interface other than loopback, can
+   run `sudo`, or can see the control checkout or the reports directory. It
+   fails when the unit can write the checkout, the `node` program, its
+   directory, `/usr/local/bin`, `/opt`, or the sandbox root. A probe failure
+   has no structured cause, and no test runs.
+4. Run `node --test` as the test user in a new unit with these settings:
+   - `ProtectSystem=strict` makes every file system read-only.
+   - `ProtectHome=tmpfs` hides `/home`, `/root`, and `/run/user`. A read-only
+     bind mount shows only the checkout, at its usual path, so the paths in
+     diagnostics do not change.
+   - `ReadWritePaths` lets the tests write only the raw coverage and TAP
+     directories. `PrivateTmp` gives them a private `/tmp`.
+   - `PrivateNetwork` leaves only loopback. `PrivateDevices`, `PrivateIPC`,
+     `NoNewPrivileges`, `RestrictSUIDSGID`, `ProtectProc=invisible`, and the
+     kernel, clock, and namespace protections remove other access.
+   - The environment has only `PATH`, `HOME=/tmp`, `TMPDIR=/tmp`, `CI`, and
+     `NODE_V8_COVERAGE`. The candidate chooses the test file names, so
+     `--expand-environment=no` stops systemd from expanding `${NAME}` in them.
+   - When the test runner ends, systemd stops every process of the unit, which
+     includes a detached process. When `systemd-run` itself stops, the
+     validator stops the unit.
+5. After the unit ends, the trusted runner user copies the raw coverage. It
+   accepts only regular `coverage-<pid>-<time>-<sequence>.json` files and never
+   follows a symbolic link. Another entry fails closed, and so do more than
+   50,000 files, more than 256 MiB in one file, or more than 2 GiB in total. The
+   validator reads the TAP report with the same rules.
+6. The trusted user runs `c8 report` over the copy and the read-only checkout.
+   c8 and TypeScript never load in a test process.
+
+Issue #52 named four limits of the earlier gate. The sandbox closes limits 1,
+2, and 4. A test cannot change a measured file and restore it before the check.
+It cannot add a file that a source pattern selects. It cannot change the control
+checkout or its c8 and TypeScript modules. Limit 3 stays in part. A test can no
+longer write a link or another unexpected entry in the raw coverage directory.
+But V8 writes the coverage data inside the test process, so code in that
+process can change the counts for a measured file. Thus a test can raise the
+measured coverage without running the code. A test can also raise it when it
+calls code and checks no result. Coverage is a minimum signal, and the review
+of tests stays necessary. A regression test shows each of the four cases.
+
+The sandbox has other limits. Tests can read files that every user can read
+outside the hidden directories, and they can use loopback. They cannot reach
+the network, so target tests must not need it. They must write their data to
+`os.tmpdir()`, not to the checkout. The dependency install stays outside the
+sandbox, because `npm ci --ignore-scripts` reads only protected manifests,
+lockfiles, and `.npmrc` files. The typecheck runs as the trusted user, because
+the TypeScript compiler runs no candidate code. Only a run on a GitHub-hosted
+runner tests the kernel enforcement. The probe checks it before every suite,
+and the job log then shows `The test sandbox passed its isolation probe`.
+Without `SDLC_TEST_USER`, as in a local run, the validator runs the tests in the
+checkout without a sandbox.
 
 ## Recovery Flow
 
@@ -1114,6 +1190,7 @@ flowchart LR
         ComponentWorker["worker.ts"]
         ComponentSource["source.ts"]
         ComponentValidate["validate.ts"]
+        ComponentSandbox["sandbox.ts"]
     end
     ComponentMain -->|"Load policy, registry, and credentials"| ComponentReconcile
     ComponentMain -->|"Resolve and validate runtime policy"| ComponentContracts
@@ -1146,6 +1223,7 @@ flowchart LR
     ComponentSource -->|"Resolve the registered target"| ComponentTargets
     ComponentValidate -->|"Read trusted policy"| ComponentContracts
     ComponentValidate -->|"Name only repairable or safe diagnostic paths"| ComponentChanges
+    ComponentValidate -->|"Run each test suite as the test user in a probed systemd unit and collect its raw coverage"| ComponentSandbox
 ```
 
 ### Component Inventory
@@ -1168,6 +1246,7 @@ flowchart LR
 | [Worker](../src/worker.ts) | Execution | CLI | Prepare, fetch target source, and package results |
 | [Source](../src/source.ts) | Execution | Transport | Bundle target commits without executing them and restore them offline |
 | [Validator](../src/validate.ts) | Execution | CLI | Run tests, enforce gates and hint rules, measure baselines, and report proven findings and candidate failures |
+| [Sandbox](../src/sandbox.ts) | Execution | Isolation | Run tests as an unprivileged user in a read-only systemd unit, probe it, and collect untrusted test output |
 
 ## State and Evidence
 
@@ -1729,11 +1808,13 @@ Agent inference credentials belong to `sdlc-agent`; they do not grant the
 controller's repository publishing authority. The CodeQL job has scoped
 `security-events: write`, but no App token and no candidate build.
 Candidate tests run in separate jobs without either App credential.
-GitHub-hosted runners give the job user passwordless `sudo` and Docker, so
-candidate code controls the files, tools, and outputs of its own job; the
-result job reads those outputs only as untrusted check data. The
-optional `coverage` job also has neither credential, and it runs only baseline
-code.
+GitHub-hosted runners give the job user passwordless `sudo` and Docker, so the
+tests run in the [test sandbox](#test-sandbox) as a user that has neither.
+Candidate code there cannot change the files or tools of its job or write its
+outputs directly. It writes only the test report and the raw coverage data that
+the job reads. The result job reads the job's outputs only as untrusted check
+data. The optional `coverage` job also has neither credential, runs only
+baseline code, and uses the same sandbox.
 
 Before the agent starts, the agent job installs the dependencies of `source/`
 with `npm ci --ignore-scripts`. The step runs on the runner, outside the agent
@@ -1802,7 +1883,10 @@ may return feature edits in `report.changes`. Testing is limited to
 baseline tests, unsafe paths, case-colliding path segments, symlinks, binary
 data, oversized changes, and conflicting branch history are rejected. Protected
 paths include every `package.json`, `package-lock.json`, `npm-shrinkwrap.json`,
-and `.npmrc`, because install steps outside the agent sandbox read them. Maintenance
+and `.npmrc`, because install steps outside the agent sandbox and the test
+sandbox read them. For example, a project `.npmrc` can name the program that npm
+runs as `git`, and npm runs it for a Git dependency even with
+`--ignore-scripts`. Maintenance
 uses the separate `maintenanceChanges` proposal field, not feature-edit authority;
 its draft PR requires an explicit writer command. Worker role instructions provide
 behavioral guidance; merely reading a role profile does not create a separate
