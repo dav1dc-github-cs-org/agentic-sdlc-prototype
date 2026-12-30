@@ -702,7 +702,9 @@ repository, so agents see the target issue only through lifecycle state.
   are already on the target's default branch stay allowed while they keep their
   place or move with their whole function. A test that changes
   or deletes a file that `policy.sourcePaths` selects also fails the gate, so
-  target tests must write their data somewhere else.
+  target tests must write their data somewhere else. The gate does not isolate
+  the tests: they run as a user with passwordless `sudo`, so review target tests
+  as code that can change the gate result.
 - **Policy:** this repository's [policy](../.github/sdlc/policy.json) applies to
   every target, including source, test, docs, and protected path patterns,
   thresholds, and budgets. Lay the target out to match, or use a separate
@@ -1513,7 +1515,9 @@ every gate runs again.
   reruns the same input once and then blocks. Repair the baseline or the
   environment through a reviewed change, then continue as in
   [Blocked Scan Repairs](#blocked-scan-repairs).
-6. The tests job runs candidate code, which can write that job's outputs. The
+6. The tests job runs candidate code, which can write that job's outputs.
+  GitHub-hosted runners give the job user passwordless `sudo`, so candidate
+  code can also change the control tools and every other file of that job. The
   result job accepts a test blocker only when the tests job failed, and only
   for a repository-wide `candidate_defect` whose diagnostics all come from
   `tests` and whose paths a coding repair may change. Other output falls back to

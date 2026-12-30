@@ -787,8 +787,13 @@ check, because the candidate runs every baseline test: a baseline test that
 changes a measured file is a baseline failure, not a candidate defect. This
 check compares bytes after the run; it does not isolate the run. Candidate code
 can still restore a file before the check reads it, add a file that a pattern
-selects, or write the raw coverage data of c8, so human review of the tests
-stays necessary. The selection includes dot directories, the contents of a directory
+selects, or write the raw coverage data of c8. It can also change the control
+checkout, including the c8 and TypeScript modules that the gate starts.
+GitHub-hosted runners give the job user passwordless `sudo` and Docker, so
+candidate code can change any file or output of the tests job. So the test gate
+does not stop tests that attack it, and human review of the tests stays
+necessary. Issue #52 tracks a test run against a read-only snapshot. The
+selection includes dot directories, the contents of a directory
 whose name matches a pattern, and links to files, a superset of the files that
 c8 can measure. It skips `node_modules`, which c8 never measures. A file that
 no `policy.sourcePaths` pattern selects, such as a test file under `test/`, is
@@ -1714,7 +1719,10 @@ digest-bound bundle artifact.
 Agent inference credentials belong to `sdlc-agent`; they do not grant the
 controller's repository publishing authority. The CodeQL job has scoped
 `security-events: write`, but no App token and no candidate build.
-Candidate tests run in separate jobs without either App credential. The
+Candidate tests run in separate jobs without either App credential.
+GitHub-hosted runners give the job user passwordless `sudo` and Docker, so
+candidate code controls the files, tools, and outputs of its own job; the
+result job reads those outputs only as untrusted check data. The
 optional `coverage` job also has neither credential, and it runs only baseline
 code.
 

@@ -420,7 +420,8 @@ issue when the PR merges.
  Coverage is a minimum signal, not a substitute for meaningful assertions.
  A coverage-ignore hint that hides a line that the baseline does not hide, or
  that moves without the code around it, fails validation, and so does a test
- that changes or deletes a measured source file.
+ that changes or deletes a measured source file. The gate does not isolate the
+ tests, which can change any file or output of their job, so review the tests.
  Agents receive these gate rules, and the baseline percentages when
  a baseline preflight measured them, as context only; `validate` measures again.
 - Existing baseline test files and automation policy are immutable to agents.
