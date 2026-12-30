@@ -68,13 +68,13 @@ export function sandboxDirectories(sandbox: Sandbox, names: string[]): Record<st
 
 // ProtectSystem=strict makes every file system read-only, and ProtectHome=tmpfs hides /home, /root, and /run/user
 // except the bound checkout. The unit has no network but loopback, no device, and no way to gain privileges.
-export function sandboxArguments(sandbox: Sandbox, plan: SandboxPlan, command: string[]): string[] {
+export function sandboxArguments(sandbox: Sandbox, plan: SandboxPlan, command: string[], timeoutMs: number): string[] {
   const properties = ['ProtectSystem=strict', 'ProtectHome=tmpfs', `BindReadOnlyPaths=${plan.readOnly.map(checkedPath).join(' ')}`,
     `ReadWritePaths=${plan.writable.map(checkedPath).join(' ')}`, 'PrivateTmp=yes', 'PrivateNetwork=yes', 'PrivateDevices=yes',
     'PrivateIPC=yes', 'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes', 'ProtectProc=invisible', 'ProtectKernelTunables=yes',
     'ProtectKernelModules=yes', 'ProtectKernelLogs=yes', 'ProtectControlGroups=yes', 'ProtectClock=yes', 'ProtectHostname=yes',
     'RestrictNamespaces=yes', 'RestrictRealtime=yes', 'LockPersonality=yes', 'UMask=0022', 'KillMode=control-group',
-    'TimeoutStopSec=10s'];
+    `RuntimeMaxSec=${timeoutMs / 1_000}s`, 'TimeoutStopSec=10s'];
   // The test file names come from the candidate, so systemd must not expand ${NAME} in them.
   return ['-n', tools.systemdRun, '--quiet', '--pipe', '--wait', '--collect', '--service-type=exec', '--expand-environment=no',
     `--unit=${plan.unit}`, `--uid=${sandbox.user}`, `--gid=${sandbox.user}`, `--working-directory=${checkedPath(plan.cwd)}`,
@@ -84,11 +84,11 @@ export function sandboxArguments(sandbox: Sandbox, plan: SandboxPlan, command: s
 
 export const sandboxPath = (node: string) => `${checkedPath(dirname(node))}:${systemPath}`;
 
-// A signal that stops systemd-run does not stop the unit, so the unit stops here; it no longer exists after a normal end.
-export function runSandboxed(sandbox: Sandbox, plan: SandboxPlan, command: string[], timeout: number): SpawnSyncReturns<string> {
+// Stopping systemd-run does not stop the unit. RuntimeMaxSec also applies if the validator exits before cleanup.
+export function runSandboxed(sandbox: Sandbox, plan: SandboxPlan, command: string[], timeoutMs: number): SpawnSyncReturns<string> {
   try {
-    return spawnSync(sandbox.sudo, sandboxArguments(sandbox, plan, command),
-      { encoding: 'utf8', env: { PATH: systemPath }, timeout, maxBuffer: 64_000_000 });
+    return spawnSync(sandbox.sudo, sandboxArguments(sandbox, plan, command, timeoutMs),
+      { encoding: 'utf8', env: { PATH: systemPath }, timeout: timeoutMs, maxBuffer: 64_000_000 });
   } finally {
     spawnSync(sandbox.sudo, ['-n', tools.systemctl, 'stop', `${plan.unit}.service`], { stdio: 'ignore', env: { PATH: systemPath },
       timeout: 120_000 });

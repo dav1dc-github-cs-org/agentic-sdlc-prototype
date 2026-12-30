@@ -425,10 +425,11 @@ issue when the PR merges.
  A coverage-ignore hint that hides a line that the baseline does not hide, or
  that moves without the code around it, fails validation. The tests run in a
  [test sandbox](docs/architecture.md#test-sandbox) as an unprivileged user,
- with a read-only checkout and no network. They cannot change a measured file
- or the gate's tools, and they reach the job's outputs only through the test
- report. Code in a test process can still change its own coverage counts, so
- review the tests.
+ with a read-only checkout and only loopback networking. Systemd limits each
+ isolation probe to 2 minutes and each test suite to 10 minutes. Tests cannot
+ change a measured file or the gate's tools. They can affect job outputs only
+ through the test report. Code in a test process can still change its own
+ coverage counts, so review the tests.
  Agents receive these gate rules, and the baseline percentages when
  a baseline preflight measured them, as context only; `validate` measures again.
 - Existing baseline test files and automation policy are immutable to agents.

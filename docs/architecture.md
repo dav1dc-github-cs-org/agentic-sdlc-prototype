@@ -884,9 +884,9 @@ steps:
 2. Create the root-owned directory `/srv/sdlc-test` with a root-owned copy of
    the probe. For each suite, create two directories in it that only the test
    user can write: one for raw V8 coverage and one for the TAP report.
-3. Run the probe as the test user with `sudo systemd-run`, in a unit with the
-   same settings as the tests. The probe fails closed when the unit runs as
-   another user, has a capability, can gain privileges, or is in another group.
+3. Run the probe as the test user with `sudo systemd-run`. Use the same
+   isolation settings as the tests. The probe fails closed when the unit runs
+   as another user, has a capability, can gain privileges, or is in another group.
    It also fails when the unit has a network interface other than loopback, can
    run `sudo`, or can see the control checkout or the reports directory. It
    fails when the unit can write the checkout, the `node` program, its
@@ -905,9 +905,11 @@ steps:
    - The environment has only `PATH`, `HOME=/tmp`, `TMPDIR=/tmp`, `CI`, and
      `NODE_V8_COVERAGE`. The candidate chooses the test file names, so
      `--expand-environment=no` stops systemd from expanding `${NAME}` in them.
-   - When the test runner ends, systemd stops every process of the unit, which
-     includes a detached process. When `systemd-run` itself stops, the
-     validator stops the unit.
+   - The validator stops the unit when `systemd-run` exits. If the validator
+     exits before cleanup, systemd still enforces the same time limits with
+     `RuntimeMaxSec`: 2 minutes per probe and 10 minutes per suite.
+     `KillMode=control-group` includes detached processes. Systemd allows
+     10 seconds for shutdown before it forces the remaining processes to exit.
 5. After the unit ends, the trusted runner user copies the raw coverage. It
    accepts only regular `coverage-<pid>-<time>-<sequence>.json` files and never
    follows a symbolic link. Another entry fails closed, and so do more than

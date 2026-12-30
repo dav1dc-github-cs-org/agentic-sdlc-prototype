@@ -1545,9 +1545,10 @@ every gate runs again.
   A baseline test that changes or deletes a measured file is a baseline
   failure. A test sandbox that fails its probe, an unexpected entry in the raw
   coverage directory, and exit 255 from `systemd-run` also have no structured
-  cause. A probe failure lists each property that the unit did not have; check
-  that the job runs on `ubuntu-latest` and do not weaken the unit. An
-  unexpected raw coverage entry, such as a symbolic link, means that a test
+  cause. The validator and systemd each allow 2 minutes for the isolation probe
+  and 10 minutes for each test suite. If the probe reports a missing isolation
+  property, check that the job runs on `ubuntu-latest`. Do not weaken the unit.
+  An unexpected raw coverage entry, such as a symbolic link, means that a test
   wrote into `NODE_V8_COVERAGE`; review that test.
   The check reports `incomplete_work`, which
   reruns the same input once and then blocks. Repair the baseline or the

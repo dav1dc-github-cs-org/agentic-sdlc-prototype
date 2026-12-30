@@ -820,6 +820,7 @@ test('limit 4: a sandboxed suite runs only node --test as the test user after a 
     for (const [position, { call, index }] of started.entries()) {
       const unit = call.find(argument => argument.startsWith('--unit='))!.slice(7);
       assert.match(unit, position % 2 ? /^sdlc-tests-/ : /^sdlc-probe-/);
+      assert.ok(call.includes(position % 2 ? 'RuntimeMaxSec=600s' : 'RuntimeMaxSec=120s'), unit);
       assert.deepEqual(log[index + 1], ['-n', '/usr/bin/systemctl', 'stop', `${unit}.service`]);
       assert.ok(call.includes('--uid=sdlc-test') && call.includes(`BindReadOnlyPaths=${realpathSync(position < 2 ? baseline : candidate)}`));
       const writable = call.find(argument => argument.startsWith('ReadWritePaths='))!.slice(15).split(' ');
@@ -932,6 +933,7 @@ test('the entry points use the sandbox that the workflow configures', () => {
       SDLC_TEST_SUDO: sandbox.sudo } });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(readFileSync(output, 'utf8'), 'coverage={"lines":100,"branches":100}\n');
-    assert.equal(units(calls()).length, 2);
+    assert.deepEqual(units(calls()).map(({ call }) => call.find(arg => arg.startsWith('RuntimeMaxSec='))),
+      ['RuntimeMaxSec=120s', 'RuntimeMaxSec=600s']);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

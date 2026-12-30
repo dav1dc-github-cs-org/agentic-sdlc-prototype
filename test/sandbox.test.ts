@@ -29,7 +29,7 @@ test('a sandboxed command runs as the test user with a read-only system, hidden 
   const sandbox = { user: 'sdlc-test', root: '/srv/sdlc-test', sudo: '/usr/bin/sudo' };
   const plan = { unit: 'sdlc-tests-1', cwd: '/home/runner/work/r/r/source', readOnly: ['/home/runner/work/r/r/source'],
     writable: ['/srv/sdlc-test/1-raw', '/srv/sdlc-test/1-tap'], environment: { PATH: '/usr/bin', HOME: '/tmp' } };
-  const args = sandboxArguments(sandbox, plan, ['/opt/node', '--test', 'test/${HOME}.test.ts']);
+  const args = sandboxArguments(sandbox, plan, ['/opt/node', '--test', 'test/${HOME}.test.ts'], 1_500);
   const end = args.indexOf('--');
   assert.deepEqual(args.slice(0, 2), ['-n', '/usr/bin/systemd-run']);
   assert.deepEqual(args.slice(end + 1), ['/opt/node', '--test', 'test/${HOME}.test.ts']);
@@ -41,10 +41,12 @@ test('a sandboxed command runs as the test user with a read-only system, hidden 
   const properties = options.flatMap((option, index) => options[index - 1] === '--property' ? [option] : []);
   for (const property of ['ProtectSystem=strict', 'ProtectHome=tmpfs', 'BindReadOnlyPaths=/home/runner/work/r/r/source',
     'ReadWritePaths=/srv/sdlc-test/1-raw /srv/sdlc-test/1-tap', 'PrivateTmp=yes', 'PrivateNetwork=yes', 'PrivateDevices=yes',
-    'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes', 'ProtectProc=invisible', 'KillMode=control-group']) {
+    'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes', 'ProtectProc=invisible', 'KillMode=control-group',
+    'RuntimeMaxSec=1.5s', 'TimeoutStopSec=10s']) {
     assert.ok(properties.includes(property), property);
   }
-  assert.throws(() => sandboxArguments(sandbox, { ...plan, readOnly: ['/home/runner/my repo'] }, ['/opt/node']), /cannot use the path/);
+  assert.throws(() => sandboxArguments(sandbox, { ...plan, readOnly: ['/home/runner/my repo'] }, ['/opt/node'], 1_500),
+    /cannot use the path/);
 });
 
 const spec: ProbeSpec = { user: 'sdlc-test', runner: 1001, readOnlyFiles: ['/w/source/test/a.test.ts', '/opt/node'],
