@@ -352,7 +352,9 @@ that no input can reach. When the type checker needs a fallback for an index
 that is in range, use a form with no runtime branch. Otherwise, add a test that
 reaches each new branch. Do not add coverage-ignore hints such as
 `/* c8 ignore next */`, and do not change the lines that an existing hint hides:
-the gate rejects a hint that hides a line that the baseline does not hide.
+the gate rejects a hint that hides a line that the baseline does not hide, and a
+hint that moves without the code around it. Move an existing hint only together
+with its whole function.
 Tests must not write, move, or delete a file that `policy.sourcePaths` selects;
 the gate also rejects a test run that changes one. Write test data to a
 temporary directory.

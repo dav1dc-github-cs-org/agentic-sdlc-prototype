@@ -415,8 +415,9 @@ issue when the PR merges.
  additional. Configure organization spending controls as well.
 - Coverage must reach 80% lines and 70% branches, with no drop from the baseline.
  Coverage is a minimum signal, not a substitute for meaningful assertions.
- A coverage-ignore hint that hides a line that the baseline does not hide fails
- validation, and so does a test that changes or deletes a measured source file.
+ A coverage-ignore hint that hides a line that the baseline does not hide, or
+ that moves without the code around it, fails validation, and so does a test
+ that changes or deletes a measured source file.
  Agents receive these gate rules, and the baseline percentages when
  a baseline preflight measured them, as context only; `validate` measures again.
 - Existing baseline test files and automation policy are immutable to agents.

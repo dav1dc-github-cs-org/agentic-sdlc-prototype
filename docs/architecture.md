@@ -636,7 +636,7 @@ flowchart TD
     GateStage -->|"Baseline preflight only"| GateMeasure
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
     GateStage -->|"validate"| GateInstall --> GateHints --> GateBaseline
-    GateHints -->|"Failure with each new hidden line"| GateResult
+    GateHints -->|"Failure with each new or moved hidden line"| GateResult
     GateBaseline --> GateCandidate --> GateSources --> GateCoverage
     GateSources -->|"Failure with each changed or missing file"| GateResult
     GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
@@ -681,9 +681,10 @@ The current checks include:
   c8, using test and source patterns from policy.
 - **Coverage:** at least 80% lines and 70% branches, with no permitted drop from
   the baseline. Missing tests or invalid coverage data fail validation. A
-  coverage-ignore hint that hides a line that the baseline does not hide fails
-  validation before any code runs. A test that changes or deletes a measured
-  file fails validation after the tests run.
+  coverage-ignore hint that hides a line that the baseline does not hide, or
+  that moves without the code around it, fails validation before any code runs.
+  A test that changes or deletes a measured file fails validation after the
+  tests run.
 
 On SARIF validation failure, the validator emits JSON-encoded diagnostics through
 a job output. Blocking findings include at most ten rule IDs, source locations,
@@ -752,12 +753,28 @@ forms of `ignore next` with an optional count, `c8` and `v8` `ignore start` and
 `ignore stop`, and `node:coverage disable` and `enable`. A test compares this
 parser with the pinned parser, so a c8 upgrade that changes the grammar fails
 the suite. A candidate line that a hint hides fails when the baseline does not
-hide a line with the same trimmed text. Thus existing hints can move with
-their code, but a new hint, a hint that moves to hide other text, or new code
-in an existing ignored range is a `candidate_defect`. The check compares text,
-not location, so a hint that moves together with a line of the same text into
-other code passes. A reviewer must check moved hints. Its `coverage.ignore`
-diagnostic names the file and lists every new hidden line. It sets `path` and
+hide a line with the same trimmed text. This first check counts copies, so a
+copy of a hidden line fails. For a file that passes it, the validator then
+aligns the baseline and candidate lines with Myers' line diff of the trimmed
+text, which `git diff` also uses. A hidden candidate line passes when it aligns
+with a hidden baseline line. A line that does not align passes only in a moved
+block: added lines that equal removed baseline lines, that hide the same lines,
+and that have at least 20 letters and digits on their visible lines, the
+minimum of `git diff --color-moved`. A moved block has only removed and added
+lines, so it cannot use a line that stays in place.
+
+Thus a hint can stay in place while other lines change, and it can move with its
+whole function. A new hint, a hint that moves to hide other text, new code in an
+existing ignored range, and a hint that moves with its line into other code are
+a `candidate_defect`. These cases also fail: a moved `ignore start` range that
+has no visible lines, a move that also changes the code next to the hint, and a
+file that needs more than 2,000 added and removed lines to align or that has too
+many equal lines to search. The check compares places, not meaning, so a hint
+stays valid when the lines around it change in place. A reviewer must still
+check hints. To keep a move that fails, a maintainer merges it to the default
+branch in a reviewed PR, and then a `/sdlc amend <feedback>` integrates that
+baseline. Its `coverage.ignore` diagnostic names the file and lists every
+hidden line that fails. It sets `path` and
 `line` to the first one only when a coding repair may change that file. The
 validator reads the
 files before candidate code runs and keeps the SHA-256 digest of each one. The
