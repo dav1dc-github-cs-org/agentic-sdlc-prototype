@@ -35,6 +35,24 @@ test('cost receipts preserve an optional validated run-time credit limit', () =>
   }
 });
 
+test('PR feedback is opt-in, bounded, and only version 2 may persist a round', () => {
+  const options = { autoRound: true, sources: ['copilot_review', 'pipeline_codeql'], maxRounds: 3, resolveFixedBotThreads: true };
+  assert.deepEqual(policySchema.parse({ ...policy, prFeedback: options }).prFeedback, { ...options, settleMinutes: 60 });
+  for (const invalid of [{ sources: [] }, { sources: ['human_review'] }, { sources: ['copilot_review', 'copilot_review'] },
+    { autoRound: 1 }, { maxRounds: 0 }, { maxRounds: 11 }, { settleMinutes: -1 }, { settleMinutes: 1441 }, { approve: true }]) {
+    assert.throws(() => policySchema.parse({ ...policy, prFeedback: { ...options, ...invalid } }));
+  }
+  const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40));
+  const prFeedback = { round: 1, status: 'waiting', headSha: state.headSha, planHash: 'c'.repeat(64),
+    trigger: 'auto', startedAt: '2026-09-08T12:00:00Z', findings: [], verdicts: [], fingerprints: [], omitted: 0,
+    alreadyAddressed: [], missingSources: [], repliedThreadIds: [], resolvedThreadIds: [] };
+  assert.deepEqual(migrateLifecycle({ ...state, prFeedback }).prFeedback, prFeedback);
+  assert.throws(() => migrateLifecycle({ ...state, prFeedback, schemaVersion: 1, spend: undefined }));
+  assert.throws(() => workerReportSchema.parse({ outcome: 'pass', summary: 'Agent',
+    advisories: { diagnostics: [], omitted: 0 } }));
+  assert.throws(() => workerReportSchema.parse({ outcome: 'pass', summary: 'Agent', findingsHash: 'f'.repeat(64) }));
+});
+
 test('state and worker contracts reject unexpected authority fields', () => {
   const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40));
   assert.deepEqual(lifecycleSchema.parse(state), state);

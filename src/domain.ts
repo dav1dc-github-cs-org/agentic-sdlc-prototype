@@ -4,7 +4,7 @@ import type { PlanPolicy } from './contracts.ts';
 export type Phase =
   | 'researching' | 'awaiting_approval' | 'decomposing' | 'coding'
   | 'scanning' | 'security' | 'testing' | 'validating' | 'documenting' | 'reviewing' | 'publishing'
-  | 'pr_open' | 'merged' | 'blocked' | 'paused' | 'cancelled'
+  | 'pr_open' | 'triaging' | 'merged' | 'blocked' | 'paused' | 'cancelled'
   | 'amending' | 'awaiting_amendment' | 'integrating' | 'preflighting' | 'maintaining';
 
 export interface Plan {
@@ -23,6 +23,7 @@ export interface Approval {
 
 export type Command =
   | { kind: 'approve'; version: number }
+  | { kind: 'address'; round: number }
   | { kind: 'approve-amendment' | 'reject-amendment'; version: number }
   | { kind: 'amend'; feedback: string }
   | { kind: 'propose-maintenance'; recoveryId: string; hash: string }
@@ -33,6 +34,7 @@ export type Command =
 // Fixed text only: a reply never repeats any part of the rejected comment.
 const commandUsage = new Map<string, string>([
   ['approve', '`/sdlc approve` needs a plan version and no other text, for example `/sdlc approve v1`.'],
+  ['address', '`/sdlc address` needs the next feedback round and no other text, for example `/sdlc address r2`.'],
   ['approve-amendment', '`/sdlc approve-amendment` needs an amendment version and no other text, for example `/sdlc approve-amendment v2`.'],
   ['reject-amendment', '`/sdlc reject-amendment` needs an amendment version and no other text, for example `/sdlc reject-amendment v2`.'],
   ['amend', '`/sdlc amend` needs feedback text. Use `/sdlc amend <feedback>`.'],
@@ -42,7 +44,7 @@ const commandUsage = new Map<string, string>([
 ]);
 const unknownCommand = 'Unknown `/sdlc` command. Use `/sdlc approve v<N>`, `/sdlc revise <feedback>`, `/sdlc amend <feedback>`, ' +
   '`/sdlc approve-amendment v<N>`, `/sdlc reject-amendment v<N>`, `/sdlc pause`, `/sdlc resume`, `/sdlc cancel`, ' +
-  '`/sdlc retry`, or `/sdlc propose-maintenance <recovery-id> <patch-hash>`.';
+  '`/sdlc retry`, `/sdlc address r<N>`, or `/sdlc propose-maintenance <recovery-id> <patch-hash>`.';
 
 export function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -79,6 +81,8 @@ export function parseCommand(body: string): Command | undefined {
   };
   const change = /^\/sdlc amend\s+([\s\S]+)$/.exec(text);
   if (change?.[1]?.trim()) return { kind: 'amend', feedback: change[1].trim() };
+  const address = /^\/sdlc address r([1-9]\d*)$/.exec(text);
+  if (address && Number.isSafeInteger(Number(address[1]))) return { kind: 'address', round: Number(address[1]) };
   const approval = /^\/sdlc approve v([1-9]\d*)$/.exec(text);
   if (approval && Number.isSafeInteger(Number(approval[1]))) {
     return { kind: 'approve', version: Number(approval[1]) };

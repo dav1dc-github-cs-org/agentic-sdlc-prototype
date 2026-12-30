@@ -127,6 +127,24 @@ test('severity declared by a query pack extension is honoured instead of blockin
     results: [{ rule: { index: 0, toolComponent: { index: 0 } }, level: 'warning' }] }] }));
 });
 
+test('passing SARIF records bounded advisory metadata across files and still checks every later result', () => {
+  const tool = { driver: {}, extensions: [{ rules: [{ id: 'js/advisory', properties: { 'security-severity': '6.9' } }] }] };
+  const result = { rule: { index: 0, toolComponent: { index: 0 } }, level: 'warning',
+    locations: [{ physicalLocation: { artifactLocation: { uri: 'apps/ui.ts' }, region: { startLine: 7 } } }],
+    message: { text: 'Check the result.\nnotAnOutput=value' } };
+  const advisories = validateSarif({ runs: [{ tool, results: [result] }] });
+  assert.deepEqual(advisories, { diagnostics: [{ ruleId: 'js/advisory', path: 'apps/ui.ts', line: 7, level: 'warning',
+    securitySeverity: 6.9, message: 'Check the result. notAnOutput=value' }], omitted: 0 });
+  validateSarif({ runs: [{ tool, results: Array(34).fill(result) }] }, advisories);
+  assert.equal(advisories.diagnostics.length, 30);
+  assert.equal(advisories.omitted, 5);
+  assert.throws(() => validateSarif({ runs: [{ tool, results: [{ ...result, level: 'error' }] }] }, advisories), /blocking/);
+  const large = validateSarif({ runs: [{ tool, results: Array(25).fill({ ...result, message: { markdown: 'a'.repeat(3000) } }) }] });
+  assert.ok(JSON.stringify(large.diagnostics).length <= 24000);
+  assert.equal(large.diagnostics[0]!.message.length, 2000);
+  assert.equal(large.omitted + large.diagnostics.length, 25);
+});
+
 test('CodeQL diagnostics identify blocking locations and bound untrusted metadata', () => {
   const rule = { id: 'js/regex/missing-regexp-anchor', properties: { 'security-severity': '7.8' } };
   const finding = { ruleIndex: 0, locations: [{ physicalLocation: {
@@ -193,6 +211,39 @@ test('CodeQL entry point emits JSON-encoded failure diagnostics without passing 
     const clean = execute({ runs: [{ tool: { driver: {} }, results: [] }] });
     assert.equal(clean.status, 0, clean.stderr);
     assert.equal(readFileSync(output, 'utf8'), '');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('an enabled CodeQL workflow emits a single explicit advisory receipt only after all SARIF files pass', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-advisories-'));
+  const output = join(directory, 'output.txt');
+  try {
+    project(directory, {
+      'src/validate.ts': readFileSync('src/validate.ts', 'utf8'),
+      '.github/sdlc/policy.json': JSON.stringify({ ...policy, prFeedback: {
+        sources: ['pipeline_codeql'], autoRound: true, maxRounds: 1, resolveFixedBotThreads: false } }),
+      'first.sarif': JSON.stringify({ runs: [{ tool: { driver: {} }, results: [] }] }),
+    });
+    symlinkSync(resolve('node_modules'), join(directory, 'node_modules'), 'dir');
+    for (const file of ['changes.ts', 'contracts.ts', 'sandbox.ts']) symlinkSync(resolve('src', file), join(directory, 'src', file));
+    const execute = () => {
+      writeFileSync(output, '');
+      return spawnSync(process.execPath, ['src/validate.ts', 'sarif', directory], {
+        cwd: directory, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output } });
+    };
+    const empty = execute();
+    assert.equal(empty.status, 0, empty.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'advisories={"diagnostics":[],"omitted":0}\n');
+    writeFileSync(join(directory, 'second.sarif'), JSON.stringify({ runs: [{
+      tool: { driver: { rules: [{ id: 'js/rule', properties: { 'security-severity': '4.1' } }] } },
+      results: [{ ruleId: 'js/rule', message: { text: 'One\nforged=output' } }],
+    }] }));
+    const passing = execute();
+    assert.equal(passing.status, 0, passing.stderr);
+    assert.match(readFileSync(output, 'utf8'), /^advisories=\{.*One forged=output.*\}\n$/);
+    writeFileSync(join(directory, 'third.sarif'), JSON.stringify({ runs: [{ tool: { driver: {} }, results: [{}] }] }));
+    assert.notEqual(execute().status, 0);
+    assert.doesNotMatch(readFileSync(output, 'utf8'), /advisories=/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

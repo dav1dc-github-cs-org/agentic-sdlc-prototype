@@ -9,6 +9,7 @@ import { policySchema } from '../src/contracts.ts';
 import { createLifecycle, executionHash, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { describeCapabilities } from '../src/changes.ts';
+import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
 
@@ -52,7 +53,7 @@ test('prepare entry point rejects untrusted workflow identity before creating co
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('prepare entry point loads and validates the registered job before writing context', () => {
+test('prepare entry point loads and validates the registered job before writing context', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-prepare-valid-'));
   const script = resolve('src/worker.ts');
   const preload = join(directory, 'mock-fetch.mjs');
@@ -175,6 +176,40 @@ globalThis.fetch = async (input, init) => {
       policy, capabilities, decisions: [],
     });
 
+    const feedback = structuredClone(state);
+    feedback.phase = 'pr_open';
+    feedback.job = undefined;
+    feedback.prNumber = 126;
+    const advisory = { ruleId: 'rule', path: 'apps/ui.ts', line: 1, level: 'warning', securitySeverity: 4, message: 'Declined text' };
+    const scan = { stage: 'scan' as const, sha: sourceSha, jobId: '123-1', runId: 1, summary: 'Passed',
+      advisories: { diagnostics: [advisory], omitted: 0 } };
+    feedback.evidence = [scan];
+    beginFeedback(feedback, { ...policy, prFeedback: { autoRound: true, sources: ['pipeline_codeql', 'copilot_review'],
+      maxRounds: 3, settleMinutes: 60, resolveFixedBotThreads: true } }, 1, 'auto', job.createdAt);
+    await collectFindings(feedback.prFeedback!, (async function* () {
+      yield { thread: { id: 'T1', commentId: 1 }, text: 'Repair text', path: 'apps/ui.ts', line: 4 };
+    })(), scan);
+    feedback.phase = 'triaging';
+    const triage = startJob(feedback, 'review', job.createdAt);
+    const triaging = execute('triage', feedback, { SDLC_JOB: triage.id, SDLC_STAGE: 'review' });
+    assert.equal(triaging.result.status, 0, triaging.result.stderr);
+    const context = JSON.parse(readFileSync(join(triaging.workspace, '.sdlc-context.json'), 'utf8'));
+    assert.deepEqual(context.findings, feedback.prFeedback!.findings);
+    assert.equal(context.state.prFeedback, undefined);
+    assert.equal(context.state.evidence[0].advisories, undefined);
+    assert.equal(context.capabilities.canProposeChanges, false);
+    assert.equal(context.state.job.findingsHash, digest(context.findings));
+    feedback.job = undefined;
+    acceptTriage(feedback, [{ id: 'F1', verdict: 'fix', rationale: 'Needed', evidence: ['line 4'] },
+      { id: 'F2', verdict: 'decline', rationale: 'Declined rationale', evidence: ['line 1'] }]);
+    const repair = startJob(feedback, 'code', job.createdAt);
+    const repairing = execute('repair', feedback, { SDLC_JOB: repair.id });
+    assert.equal(repairing.result.status, 0, repairing.result.stderr);
+    const repairText = readFileSync(join(repairing.workspace, '.sdlc-context.json'), 'utf8');
+    assert.doesNotMatch(repairText, /Declined text|Declined rationale/);
+    assert.deepEqual(JSON.parse(repairText).repairs, [{ id: 'F1', source: 'copilot_review', path: 'apps/ui.ts', line: 4,
+      untrustedText: 'Repair text', rationale: 'Needed' }]);
+
     const mismatches: [string, unknown, Record<string, string>][] = [
       ['source', state, { SDLC_SOURCE_SHA: 'b'.repeat(40) }],
       ['stage', state, { SDLC_STAGE: 'security' }],
@@ -254,6 +289,18 @@ test('collect entry point derives authority and changes from registered state', 
       assert.deepEqual(JSON.parse(readFileSync(join(output, 'result.json'), 'utf8')),
         { jobId: job.id, inputSha: job.inputSha, outcome: 'blocked', summary, changes: [] });
     }
+    state.phase = 'triaging';
+    job.stage = 'review';
+    job.purpose = 'pr_feedback';
+    job.findingsHash = 'a'.repeat(64);
+    writeFileSync(join(directory, '.sdlc-context.json'), JSON.stringify({ state, policy }));
+    const triage = { outcome: 'pass', summary: 'Reviewed',
+      verdicts: [{ id: 'F1', verdict: 'decline', rationale: 'Not applicable', evidence: ['Existing test'] }] };
+    writeFileSync(join(output, 'report.json'), JSON.stringify(triage));
+    execFileSync(process.execPath, [script, 'collect'], { cwd: directory, env: { ...process.env, GITHUB_WORKSPACE: directory } });
+    assert.deepEqual(JSON.parse(readFileSync(join(output, 'result.json'), 'utf8')), {
+      ...triage, jobId: job.id, inputSha: sha, findingsHash: job.findingsHash, changes: [],
+    });
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -373,7 +420,7 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
   const script = resolve('src/worker.ts');
   try {
     const execute = (stage: string, results: Record<string, { result: string; outputs?: {
-      diagnostics?: string; integration_hash?: string; blocker?: string; coverage?: string;
+      diagnostics?: string; integration_hash?: string; blocker?: string; coverage?: string; advisories?: string;
     } }>) => {
       execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
         ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: stage,
@@ -383,6 +430,12 @@ test('check-result entry point treats skipped, missing, and failed checks as fai
     };
     const good = { prepare: { result: 'success' }, codeql: { result: 'success' }, security: { result: 'success' } };
     assert.equal(execute('scan', good).outcome, 'pass');
+    const advisories = { diagnostics: [{ ruleId: 'rule', path: 'apps/ui.ts', line: 5, level: 'warning',
+      securitySeverity: 3.1, message: 'Untrusted advisory' }], omitted: 2 };
+    const codeql = { result: 'success', outputs: { advisories: JSON.stringify(advisories) } };
+    assert.deepEqual(execute('scan', { ...good, codeql }).advisories, advisories);
+    assert.equal(execute('scan', { ...good, codeql, security: { result: 'failure' } }).advisories, undefined);
+    assert.equal(execute('validate', { ...good, codeql, tests: { result: 'success' } }).advisories, undefined);
     for (const result of ['skipped', 'failure', 'cancelled']) {
       assert.equal(execute('scan', { ...good, security: { result } }).outcome, 'changes_requested');
     }

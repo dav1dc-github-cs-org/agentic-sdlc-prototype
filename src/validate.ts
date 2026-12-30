@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { isRepairableSourcePath, isSafePath } from './changes.ts';
-import { policySchema, type Blocker, type Policy } from './contracts.ts';
+import { maxFindingChars, maxFindings, policySchema, type Advisories, type Blocker, type Policy } from './contracts.ts';
 import { collectCoverage, prepareSandbox, probeFile, readUntrusted, runSandboxed, sandboxDirectories, sandboxFromEnvironment,
   sandboxPath, shareOutputs, type ProbeSpec, type Sandbox, type SandboxRun } from './sandbox.ts';
 
@@ -100,7 +100,7 @@ function fixText(fix: z.infer<typeof vulnerableSchema>['fixAvailable']): string 
   return fix ? `; the fix requires ${fix.name}@${fix.version}${fix.isSemVerMajor ? ', a major version change' : ''}` : '';
 }
 
-export function validateSarif(input: unknown): void {
+export function validateSarif(input: unknown, advisories: Advisories = { diagnostics: [], omitted: 0 }): Advisories {
   const component = z.object({ rules: z.array(z.object({
     id: z.string(), properties: z.record(z.string(), z.unknown()).optional(),
   })).default([]) });
@@ -113,6 +113,7 @@ export function validateSarif(input: unknown): void {
         toolComponent: z.object({ index: z.number().int().nonnegative().optional() }).optional(),
       }).optional(),
       level: z.string().optional(),
+      message: loose(z.object({ text: z.string().optional(), markdown: z.string().optional() })),
       locations: z.array(z.object({ physicalLocation: z.object({
         artifactLocation: z.object({ uri: z.string().optional() }).optional(),
         region: z.object({ startLine: z.number().int().positive().optional() }).optional(),
@@ -133,18 +134,29 @@ export function validateSarif(input: unknown): void {
       const rule = (result.ruleId === undefined ? undefined : declared.get(result.ruleId)) ??
         (index === undefined ? undefined : owner?.rules[index]);
       const severity = Number(rule?.properties?.['security-severity']);
+      const location = result.locations[0]?.physicalLocation;
+      const line = location?.region?.startLine;
       if (result.level === 'error' || !Number.isFinite(severity) || severity >= 7) {
         blocking += 1;
         if (details.length < 10) {
-          const location = result.locations[0]?.physicalLocation;
           const identifier = (result.ruleId ?? rule?.id ?? 'unknown rule').replace(/\s+/g, ' ').slice(0, 200);
           const path = (location?.artifactLocation?.uri ?? 'unknown location').replace(/\s+/g, ' ').slice(0, 300);
-          const line = location?.region?.startLine;
           details.push(`${identifier} at ${path}${line === undefined ? '' : `:${line}`} ` +
             `(security severity ${Number.isFinite(severity) ? severity : 'unclassified'})`);
           diagnostics.push({ tool: 'codeql', ruleId: identifier.slice(0, 160), path: path.slice(0, 240),
             ...(line === undefined ? {} : { line }), message: details[details.length - 1]! });
         }
+      } else if (advisories.diagnostics.length < maxFindings) {
+        const diagnostic = {
+          ruleId: clean(result.ruleId ?? rule?.id ?? '', 160) || 'unknown rule',
+          path: clean(location?.artifactLocation?.uri ?? '', 240) || 'unknown location',
+          ...(line === undefined ? {} : { line }), level: clean(result.level ?? '', 32) || 'warning', securitySeverity: severity,
+          message: clean(result.message?.text ?? result.message?.markdown ?? '', 2000) || 'No CodeQL message provided',
+        };
+        if (JSON.stringify([...advisories.diagnostics, diagnostic]).length <= maxFindingChars) advisories.diagnostics.push(diagnostic);
+        else advisories.omitted += 1;
+      } else {
+        advisories.omitted += 1;
       }
     }
   }
@@ -155,6 +167,7 @@ export function validateSarif(input: unknown): void {
       constraint: 'Required CodeQL findings policy', diagnostics, remedies: ['Repair the identified findings and rerun the same scanner policy'],
     });
   }
+  return advisories;
 }
 
 const findingSchema = z.object({ RuleID: loose(z.string()), Description: loose(z.string()), File: loose(z.string()),
@@ -767,7 +780,11 @@ if (import.meta.main) {
       const directory = process.argv[3]!;
       const files = readdirSync(directory).filter(file => file.endsWith('.sarif')).sort();
       if (!files.length) throw new Error('CodeQL did not produce a SARIF report');
-      for (const file of files) validateSarif(JSON.parse(readFileSync(join(directory, file), 'utf8')));
+      const advisories: Advisories = { diagnostics: [], omitted: 0 };
+      for (const file of files) validateSarif(JSON.parse(readFileSync(join(directory, file), 'utf8')), advisories);
+      if (process.env.GITHUB_OUTPUT && policy.prFeedback?.sources.includes('pipeline_codeql')) {
+        appendFileSync(process.env.GITHUB_OUTPUT, `advisories=${JSON.stringify(advisories)}\n`);
+      }
     }, 'CodeQL validation failed');
   } else if (command === 'audit') {
     // npm audits the shrinkwrap file when the source has one, so the diagnostics name the file that npm read.

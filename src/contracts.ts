@@ -77,7 +77,7 @@ export const phaseSchema = z.enum([
   'testing', 'validating', 'documenting', 'reviewing', 'publishing', 'pr_open', 'merged', 'blocked', 'paused', 'cancelled',
   'amending', 'awaiting_amendment', 'integrating',
   'preflighting',
-  'maintaining',
+  'maintaining', 'triaging',
 ]);
 
 export const taskSchema = z.object({
@@ -147,8 +147,70 @@ export const coverageNumbersSchema = z.object({
   lines: z.number().finite().min(0).max(100), branches: z.number().finite().min(0).max(100),
 }).strict();
 
+const jobIdSchema = z.string().regex(/^\d+-\d+$/);
+const feedbackSourceSchema = z.enum(['copilot_review', 'pipeline_codeql']);
+const roundSchema = numberSchema.max(10);
+export const maxFindings = 30;
+export const maxFindingChars = 24_000;
+const prFeedbackPolicySchema = z.object({
+  autoRound: z.boolean(),
+  sources: z.array(feedbackSourceSchema).min(1).max(2).refine(sources => new Set(sources).size === sources.length,
+    'Feedback sources must be unique'),
+  maxRounds: roundSchema, settleMinutes: numberSchema.max(1440).default(60), resolveFixedBotThreads: z.boolean(),
+}).strict();
+
+const location = { path: text.max(240), line: numberSchema.optional() };
+const advisoryFields = {
+  ruleId: text.max(160), level: text.max(32).refine(value => value !== 'error'), securitySeverity: z.number().finite().lt(7),
+};
+export const advisoriesSchema = z.object({
+  diagnostics: z.array(z.object({ ...location, ...advisoryFields, message: text.max(2000) }).strict()).max(maxFindings),
+  omitted: z.number().int().nonnegative(),
+}).strict().refine(value => JSON.stringify(value.diagnostics).length <= maxFindingChars, 'Advisory budget exceeded');
+export type Advisories = z.infer<typeof advisoriesSchema>;
+
+const threadIdSchema = z.string().regex(/^[A-Za-z0-9_=-]{1,200}$/);
+const threadSchema = z.object({ id: threadIdSchema, commentId: numberSchema }).strict();
+export type FeedbackThread = z.infer<typeof threadSchema>;
+const findingIdSchema = z.string().regex(/^F([1-9]|[12]\d|30)$/);
+const findingFields = { id: findingIdSchema, fingerprint: hashSchema, ...location, text: text.max(4000) };
+export const findingSchema = z.discriminatedUnion('source', [
+  z.object({ ...findingFields, source: z.literal('copilot_review'), threads: z.array(threadSchema).min(1).max(maxFindings) }).strict(),
+  z.object({ ...findingFields, source: z.literal('pipeline_codeql'), ...advisoryFields,
+    scanJobId: jobIdSchema, runId: numberSchema }).strict(),
+]);
+export type Finding = z.infer<typeof findingSchema>;
+const verdictSchema = z.object({
+  id: findingIdSchema, verdict: z.enum(['fix', 'decline', 'out_of_scope', 'duplicate']),
+  rationale: text.max(1000), evidence: z.array(text.max(1000)).min(1).max(4), duplicateOf: findingIdSchema.optional(),
+}).strict().refine(item => (item.verdict === 'duplicate') === (item.duplicateOf !== undefined),
+  'Only duplicate verdicts require a reference');
+export type Verdict = z.infer<typeof verdictSchema>;
+
+const prFeedbackSchema = z.object({
+  round: roundSchema, status: z.enum(['waiting', 'triaging', 'repairing', 'replying', 'done']),
+  headSha: shaSchema, planHash: hashSchema, startedAt: z.iso.datetime(),
+  trigger: z.union([z.literal('auto'), z.object({ actor: text.max(100), commentId: numberSchema, at: z.iso.datetime() }).strict()]),
+  reviewRequest: z.enum(['pending', 'unavailable']).optional(),
+  missingSources: z.array(feedbackSourceSchema).max(2),
+  omitted: z.number().int().nonnegative(),
+  alreadyAddressed: z.array(z.object({ round: roundSchema, count: numberSchema }).strict()).max(10),
+  findings: z.array(findingSchema).max(maxFindings).refine(items => JSON.stringify(items).length <= maxFindingChars &&
+    items.reduce((n, item) => n + (item.source === 'copilot_review' ? item.threads.length : 1), 0) <= maxFindings,
+  'Feedback finding budget exceeded'),
+  findingsHash: hashSchema.optional(), verdicts: z.array(verdictSchema).max(maxFindings),
+  triageJobId: jobIdSchema.optional(), repairJobId: jobIdSchema.optional(), repairedSha: shaSchema.optional(),
+  pendingPush: z.object({ jobId: jobIdSchema, sha: shaSchema }).strict().optional(),
+  pendingReady: z.object({ pullId: text.max(200), sha: shaSchema }).strict().optional(),
+  pendingReopen: threadSchema.optional(),
+  repliedThreadIds: z.array(threadIdSchema).max(maxFindings), resolvedThreadIds: z.array(threadIdSchema).max(maxFindings),
+  skippedThreadIds: z.array(threadIdSchema).max(maxFindings).optional(),
+  fingerprints: z.array(z.object({ fingerprint: hashSchema, round: roundSchema }).strict()).max(10 * maxFindings),
+}).strict();
+export type PrFeedback = z.infer<typeof prFeedbackSchema>;
+
 const reportObjectSchema = z.object({
-  jobId: z.string().regex(/^\d+-\d+$/),
+  jobId: jobIdSchema,
   inputSha: shaSchema,
   outcome: z.enum(['pass', 'changes_requested', 'blocked']),
   summary: text.max(12000),
@@ -159,12 +221,17 @@ const reportObjectSchema = z.object({
   split: z.array(stepSchema).min(2).max(12).optional(),
   integrationHash: hashSchema.optional(),
   baselineCoverage: coverageNumbersSchema.optional(),
+  advisories: advisoriesSchema.optional(),
+  findingsHash: hashSchema.optional(),
+  verdicts: z.array(verdictSchema).min(1).max(maxFindings).optional(),
   maintenanceChanges: z.array(changeSchema).min(1).max(30).optional(),
   tasks: z.array(taskSchema).max(12).optional(),
   changes: z.array(changeSchema).max(60).default([]),
 }).strict();
 // Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors.
-export const workerReportSchema = reportObjectSchema.omit({ jobId: true, inputSha: true, changes: true, baselineCoverage: true });
+export const workerReportSchema = reportObjectSchema.omit({
+  jobId: true, inputSha: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
+});
 export const reportSchema = reportObjectSchema.refine(report => report.outcome !== 'pass' || report.blocker === undefined,
   'Passing reports cannot contain unresolved blockers').refine(report => report.split === undefined ||
     report.outcome === 'blocked' && report.blocker?.category === 'incomplete_work', 'Splits require an incomplete-work blocker')
@@ -186,6 +253,7 @@ export const policySchema = z.object({
   maxFiles: numberSchema.max(60), maxChangeBytes: numberSchema.max(1_000_000),
   maxJobCredits: numberSchema.max(10_000),
   preflight: z.boolean().optional(),
+  prFeedback: prFeedbackPolicySchema.optional(),
   protectedPaths: z.array(text).min(1), testPaths: z.array(text).min(1),
   sourcePaths: z.array(text).min(1), docsPaths: z.array(text).min(1),
   coverage: z.object({
@@ -236,14 +304,15 @@ export function parseIntakeEvent(input: unknown, label: string): Intake | undefi
 }
 
 const jobSchema = z.object({
-  id: z.string().regex(/^\d+-\d+$/), stage: stageSchema,
+  id: jobIdSchema, stage: stageSchema,
   inputSha: shaSchema, controlSha: shaSchema, planHash: hashSchema.nullable(),
   taskId: z.string().nullable(), feedback: z.string().max(24000),
   attempt: numberSchema.max(3), createdAt: z.iso.datetime(),
   dispatchedAt: z.iso.datetime().optional(), runId: numberSchema.optional(),
   costedRun: numberSchema.optional(),
   stepId: taskIdSchema.optional(), executionHash: hashSchema.optional(),
-  purpose: z.enum(['amendment', 'baseline_preflight', 'dependency_preflight', 'dependency_repair']).optional(),
+  purpose: z.enum(['amendment', 'baseline_preflight', 'dependency_preflight', 'dependency_repair', 'pr_feedback']).optional(),
+  findingsHash: hashSchema.optional(),
   probeSha: shaSchema.optional(),
 }).strict();
 
@@ -311,6 +380,7 @@ export const lifecycleSchema = z.object({
   job: jobSchema.optional(),
   evidence: z.array(z.object({
     stage: stageSchema, sha: shaSchema, jobId: text, runId: numberSchema, summary: text.max(12000),
+    advisories: advisoriesSchema.optional(),
   }).strict()).max(100),
   processedEvents: z.array(z.string()).max(10000),
   sequence: z.number().int().min(0), repairs: z.number().int().min(0), failures: z.number().int().min(0),
@@ -361,6 +431,7 @@ export const lifecycleSchema = z.object({
   maintenanceRecovery: jobSchema.shape.id.optional(),
   feedback: z.string().max(24000), resumePhase: phaseSchema.optional(), error: z.string().max(12000).optional(),
   prNumber: numberSchema.optional(),
+  prFeedback: prFeedbackSchema.optional(),
   quiescent: z.literal(true).optional(),
 }).strict() satisfies z.ZodType<Lifecycle>;
 
@@ -372,7 +443,8 @@ const storedLifecycleSchema = z.discriminatedUnion('schemaVersion', [
     amendment: z.never().optional(), amendmentHistory: z.never().optional(), retention: z.never().optional(), revisions: z.never().optional(),
     decisionHistory: z.never().optional(),
     preflight: z.never().optional(), baselineCoverage: z.never().optional(), vendorRepair: z.never().optional(),
-    maintenanceRecovery: z.never().optional(), planVersion: z.never().optional(), quiescent: z.never().optional() }),
+    maintenanceRecovery: z.never().optional(), planVersion: z.never().optional(), quiescent: z.never().optional(),
+    prFeedback: z.never().optional() }),
 ]);
 
 export function migrateLifecycle(input: unknown): Lifecycle {

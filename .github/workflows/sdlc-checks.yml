@@ -124,6 +124,7 @@ jobs:
     outputs:
       diagnostics: ${{ steps.findings.outputs.diagnostics }}
       blocker: ${{ steps.findings.outputs.blocker }}
+      advisories: ${{ steps.findings.outputs.advisories }}
     permissions:
       contents: read
       security-events: write

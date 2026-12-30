@@ -138,6 +138,7 @@ test('checks cannot pass by silently skipping a required stage', () => {
     '${{ needs.prepare.outputs.scan_sha }}');
   assert.equal(workflow.jobs.codeql.steps.find((step: { uses?: string }) => step.uses?.includes('/init@')).with['build-mode'], 'none');
   assert.equal(workflow.jobs.codeql.outputs.diagnostics, '${{ steps.findings.outputs.diagnostics }}');
+  assert.equal(workflow.jobs.codeql.outputs.advisories, '${{ steps.findings.outputs.advisories }}');
   const gate = workflow.jobs.codeql.steps.find((step: { id?: string }) => step.id === 'findings');
   assert.match(gate.run, /validate\.ts sarif/);
   assert.equal(gate['continue-on-error'], undefined);

@@ -1,5 +1,5 @@
 import { digest, planHash, type Approval, type Phase, type Plan } from './domain.ts';
-import type { Amendment, AmendmentDecision, Cost, DelegatedDecision, Recovery, Report } from './contracts.ts';
+import type { Advisories, Amendment, AmendmentDecision, Cost, DelegatedDecision, PrFeedback, Recovery, Report } from './contracts.ts';
 import type { DependencyPatch } from './dependencies.ts';
 
 export type Stage = 'research' | 'decompose' | 'code' | 'scan' | 'security' | 'test' | 'validate' | 'document' | 'review' | 'integrate' | 'maintain';
@@ -7,6 +7,9 @@ const delegatedDecisionStages: readonly Stage[] = ['decompose', 'code', 'securit
 const publicationStages = ['scan', 'security', 'test', 'validate', 'document', 'review'] as const;
 const publicationPhases: Record<typeof publicationStages[number], Phase> = {
   scan: 'scanning', security: 'security', test: 'testing', validate: 'validating', document: 'documenting', review: 'reviewing',
+};
+const phases: Record<Stage, Phase> = {
+  ...publicationPhases, research: 'researching', decompose: 'decomposing', code: 'coding', integrate: 'integrating', maintain: 'maintaining',
 };
 
 export interface Task {
@@ -37,7 +40,8 @@ export interface Job {
   costedRun?: number;
   stepId?: string;
   executionHash?: string;
-  purpose?: 'amendment' | 'baseline_preflight' | 'dependency_preflight' | 'dependency_repair';
+  purpose?: 'amendment' | 'baseline_preflight' | 'dependency_preflight' | 'dependency_repair' | 'pr_feedback';
+  findingsHash?: string;
   probeSha?: string;
 }
 
@@ -83,6 +87,7 @@ export interface Evidence {
   jobId: string;
   runId: number;
   summary: string;
+  advisories?: Advisories;
 }
 
 export interface TargetRef { id: number; repository: string }
@@ -139,6 +144,7 @@ export interface Lifecycle {
   resumePhase?: Phase;
   error?: string;
   prNumber?: number;
+  prFeedback?: PrFeedback;
   // Set after a finished lifecycle settles its costs and writes its final status; scans then stop after the state read.
   quiescent?: true;
 }
@@ -296,6 +302,8 @@ export function executionHash(state: Lifecycle): string {
   dependencyChoices: Object.entries(state.dependencyChoices ?? {}).sort(([first], [second]) => first.localeCompare(second)),
   amendment: state.amendment ? { version: state.amendment.version, sourceSha: state.amendment.sourceSha,
     targetSha: state.amendment.targetSha, controlSha: state.amendment.controlSha } : undefined,
+  prFeedback: state.prFeedback && { round: state.prFeedback.round, headSha: state.prFeedback.headSha,
+    findingsHash: state.prFeedback.findingsHash, verdicts: state.prFeedback.verdicts },
   preflight: state.preflight, vendorRepair: state.vendorRepair, maintenanceRecovery: state.maintenanceRecovery });
 }
 
@@ -358,6 +366,24 @@ export function jobPlan(state: Lifecycle, job: Pick<Job, 'purpose'>): Plan | und
 }
 
 export function assertJobAuthorization(state: Lifecycle, job: Job): void {
+  const round = state.prFeedback;
+  if (round || state.phase === 'triaging' || job.purpose === 'pr_feedback' || job.findingsHash) {
+    assertApproved(state);
+    if (!round || !state.prNumber || job.taskId !== null || job.stepId || job.probeSha ||
+        round.planHash !== state.plan!.hash || job.planHash !== round.planHash ||
+        job.controlSha !== state.controlSha || job.inputSha !== state.headSha || job.executionHash !== executionHash(state) ||
+        !round.findings.length || round.findingsHash !== digest(round.findings)) throw new Error('Stale PR feedback binding');
+    if (state.phase === 'triaging' || job.purpose === 'pr_feedback' || round.status === 'triaging') {
+      if (state.phase !== 'triaging' || round.status !== 'triaging' || job.stage !== 'review' || job.purpose !== 'pr_feedback' ||
+          job.id !== round.triageJobId || job.findingsHash !== round.findingsHash ||
+          job.inputSha !== round.headSha) throw new Error('Invalid registered PR feedback triage');
+    } else if (round.status !== 'repairing' || job.purpose || job.findingsHash || state.phase !== phases[job.stage] ||
+        !round.triageJobId || !round.verdicts.some(item => item.verdict === 'fix') ||
+        job.stage !== 'code' && !publicationStages.some(stage => stage === job.stage)) {
+      throw new Error('Invalid PR feedback repair job');
+    }
+    return;
+  }
   if (job.stage === 'maintain') {
     const recovery = state.recoveries?.find(item => item.id === state.maintenanceRecovery);
     if (state.phase !== 'maintaining' || recovery?.status !== 'waiting_maintainer' || !recovery.maintenanceBase ||
@@ -376,23 +402,17 @@ export function assertJobAuthorization(state: Lifecycle, job: Job): void {
 
 export function startJob(state: Lifecycle, stage: Stage, at: string): Job {
   if (state.job) throw new Error('A job is already active');
-  const phases: Record<Stage, Phase> = {
-    research: 'researching', decompose: 'decomposing', code: 'coding',
-    scan: 'scanning', security: 'security', test: 'testing', validate: 'validating',
-    document: 'documenting', review: 'reviewing',
-    integrate: 'integrating',
-    maintain: 'maintaining',
-  };
   if (state.phase !== phases[stage] && !(stage === 'research' && state.phase === 'amending') &&
+      !(stage === 'review' && state.phase === 'triaging') &&
       !(stage === 'scan' && state.phase === 'preflighting' && state.preflight)) {
     throw new Error('Stage does not match lifecycle phase');
   }
   if (!['research', 'maintain'].includes(stage) && state.phase !== 'preflighting') assertApproved(state);
-  const task = stage === 'code' && !state.vendorRepair ? nextTask(state) : undefined;
+  const task = stage === 'code' && !state.vendorRepair && !state.prFeedback ? nextTask(state) : undefined;
   const stepId = task?.steps?.find(step => !step.completed)?.id;
   if (stage === 'code' && !task && !state.feedback) throw new Error('No dependency-ready task');
   state.sequence += 1;
-  const purpose = state.phase === 'amending' ? 'amendment' as const :
+  const purpose: Job['purpose'] = state.phase === 'triaging' ? 'pr_feedback' : state.phase === 'amending' ? 'amendment' :
     state.phase === 'preflighting' ? (state.preflight!.kind === 'baseline' ? 'baseline_preflight' as const : 'dependency_preflight' as const) :
       stage === 'code' && state.vendorRepair ? 'dependency_repair' as const : undefined;
   state.job = {
@@ -402,6 +422,10 @@ export function startJob(state: Lifecycle, stage: Stage, at: string): Job {
     ...(purpose ? { purpose } : {}), ...(state.preflight ? { probeSha: state.preflight.sourceSha } : {}),
     feedback: state.feedback, attempt: 1, createdAt: at,
   };
+  if (purpose === 'pr_feedback' && state.prFeedback) {
+    state.prFeedback.triageJobId = state.job.id;
+    state.job.findingsHash = state.prFeedback.findingsHash;
+  }
   assertJobAuthorization(state, state.job);
   return state.job;
 }
@@ -447,6 +471,13 @@ export function requestRepair(state: Lifecycle, feedback: string, maximum: numbe
 
 export function assertPublishable(state: Lifecycle): void {
   assertApproved(state);
+  const round = state.prFeedback;
+  if ((state.prNumber || round) && (!state.prNumber || !round || round.status !== 'repairing' ||
+      !round.triageJobId || !round.repairJobId || round.pendingPush ||
+      state.headSha === round.headSha || state.plan!.hash !== round.planHash || round.findingsHash !== digest(round.findings) ||
+      !round.verdicts.some(item => item.verdict === 'fix'))) {
+    throw new Error('Publishing to an existing PR requires a completed feedback repair on a new head');
+  }
   if (state.amendment || state.preflight || state.vendorRepair || state.recoveries?.some(item => item.status !== 'resolved')) {
     throw new Error('Unresolved recovery prevents publication');
   }

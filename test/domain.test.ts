@@ -52,6 +52,14 @@ test('only standalone, exact approval commands are accepted', () => {
   ]) assert.equal(parseCommand(text)?.kind, 'invalid');
 });
 
+test('address uses one exact positive round number', () => {
+  assert.deepEqual(parseCommand(' /sdlc address r2\n'), { kind: 'address', round: 2 });
+  for (const suffix of ['', 'r0', 'r01', 'v2', 'R2', 'r2 now', 'r2\nr3', 'r9007199254740992']) {
+    const command = parseCommand(`/sdlc address ${suffix}`);
+    assert.ok(command?.kind === 'invalid' && command.reason.includes('/sdlc address r2'));
+  }
+});
+
 test('a comment that starts with /sdlc but matches no command form returns a fixed usage reason', () => {
   const reason = (text: string) => {
     const command = parseCommand(text);
