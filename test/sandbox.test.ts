@@ -15,10 +15,14 @@ test('the sandbox is configured only from a plain user name and plain absolute p
     { user: 'sdlc-test', root: '/srv/other', sudo: '/opt/fake/sudo' });
   assert.throws(() => sandboxFromEnvironment({ SDLC_TEST_USER: 'root;id' }), /plain system user name/);
   // systemd reads a space as a list separator and ':', '-', or '+' as options, so such paths never reach a property.
-  for (const path of ['relative', '/srv/a b', '/srv/a:b', '/-srv', '/+srv', '/srv/../etc', '/srv/./x', '/srv/$HOME']) {
+  // A long path that fails at its end must not backtrack exponentially.
+  for (const path of ['relative', '/srv/a b', '/srv/a:b', '/-srv', '/+srv', '/srv/../etc', '/srv/./x', '/srv/$HOME', '/srv//x',
+    `/${'a'.repeat(64)}:`]) {
     assert.throws(() => checkedPath(path), /cannot use the path/, path);
   }
-  assert.equal(checkedPath('/home/runner/work/repo/repo/source'), '/home/runner/work/repo/repo/source');
+  for (const path of ['/', '/srv/', '/home/runner/work/repo/repo/source', '/opt/hostedtoolcache/node/24.8.0/x64/bin']) {
+    assert.equal(checkedPath(path), path);
+  }
 });
 
 test('a sandboxed command runs as the test user with a read-only system, hidden homes, and no network', () => {
@@ -54,6 +58,7 @@ const isolated: ProbeFacts = { user: 'sdlc-test', uid: 999, gid: 999, status, in
 
 test('the sandbox probe fails closed for each missing isolation property', () => {
   assert.deepEqual(probeFailures(spec, isolated), []);
+  assert.deepEqual(probeFailures(spec, { ...isolated, status: status.replace('Groups:\t999 ', 'Groups:\t') }), []);
   const cases: [Partial<ProbeFacts>, string][] = [
     [{ user: 'runner', uid: 1001 }, 'runs as runner (uid 1001), not as the unprivileged user sdlc-test'],
     [{ uid: 0 }, 'runs as sdlc-test (uid 0), not as the unprivileged user sdlc-test'],

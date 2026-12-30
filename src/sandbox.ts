@@ -14,8 +14,9 @@ export interface SandboxPlan { unit: string; cwd: string; readOnly: string[]; wr
 const tools = { systemdRun: '/usr/bin/systemd-run', systemctl: '/usr/bin/systemctl', useradd: '/usr/sbin/useradd', install: '/usr/bin/install' };
 const systemPath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 // systemd splits path lists on spaces and reads ':', '-', and '+' as options, so a path keeps to a plain character set.
-// Each segment starts with a letter, a digit, or '_', so no segment is '.' or '..'.
-const plainPath = /^\/(?:[A-Za-z0-9_][A-Za-z0-9._-]*\/?)*$/;
+// Each segment starts with a letter, a digit, or '_', so no segment is '.' or '..'. A '/' must separate the
+// segments, so the pattern has one way to match and cannot backtrack exponentially.
+const plainPath = /^\/(?:[A-Za-z0-9_][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)*\/?)?$/;
 
 export function checkedPath(path: string): string {
   if (!plainPath.test(path)) {
@@ -155,7 +156,8 @@ const attempt = (action: () => void): Outcome => {
     return denials.includes(code) ? 'denied' : code;
   }
 };
-const statusField = (status: string, name: string) => new RegExp(`^${name}:\\s*(.*)$`, 'm').exec(status)?.[1]?.trim();
+// The value stays on its own line, so an empty field never reads the next one.
+const statusField = (status: string, name: string) => new RegExp(`^${name}:(.*)$`, 'm').exec(status)?.[1]?.trim();
 
 // The probe fails closed: each fact must show the isolation that the unit claims, or the suite does not run.
 export function probeFailures(spec: ProbeSpec, facts: ProbeFacts): string[] {
