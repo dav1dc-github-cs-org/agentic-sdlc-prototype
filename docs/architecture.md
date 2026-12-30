@@ -1741,17 +1741,21 @@ firewall, with no secret, token, or expression input. It runs before any
 checkpoint is restored, so npm reads only the registered commit's manifests,
 lockfile, and `.npmrc`, which are all protected paths. No package code runs.
 The step also lists `/node_modules/` in the source repository's local Git
-exclude file, so installed files never enter a worker result, even when the
-source does not ignore them. Inside the firewall, the agent runs the source's
-checks with those packages.
+exclude file, so the files that this step installs never enter a worker result,
+even when the source does not ignore them. Inside the firewall, the agent runs
+the source's checks with those packages.
 
 The agent firewall admits GitHub hosts, gh-aw's default hosts for certificates
 and Ubuntu packages, and one npm registry, `registry.npmjs.org`, where research
 reads the archives of a proposed dependency. So the agent can download a
 package or other code and run it in the sandbox. It cannot change the packages
-of a result: manifests, lockfiles, and `.npmrc` are protected paths, the local
-exclude keeps `node_modules/` out of every result, and the check jobs install
-only the committed lockfile.
+that the checks install: manifests, lockfiles, and `.npmrc` are protected
+paths, and the check jobs install only the committed lockfile. The local
+exclude keeps only the root `node_modules/` out of a result. Package code that
+the agent copies or installs at another path, such as a nested `node_modules/`
+or a file under `src/`, is part of the result like other code. The dependency
+audit reads only the lockfile, so it does not see such code. The gates and the
+reviewers must check it as code of the change.
 
 Code that the agent downloads runs with the agent's access, so the container
 must hold no credential. With gh-aw v0.88.7 and its firewall v0.28.14, the

@@ -286,8 +286,9 @@ The generated workflow uses sandbox containers on GitHub-hosted runners. Before
 the sandbox starts, a step installs the source's locked dependencies with
 `npm ci --ignore-scripts`, outside the agent firewall, so the agent can run the
 source's checks. The firewall admits GitHub hosts and one npm registry,
-`registry.npmjs.org`, so the agent can download code, but a package that it
-installs never reaches a result; see
+`registry.npmjs.org`, so the agent can download code. The root `node_modules/`
+stays out of every result, but code that the agent copies or installs at
+another path is part of its result, so review it like other code; see
 [Trust Boundaries and Scope](architecture.md#trust-boundaries-and-scope). Docker
 is not a local development requirement. Do not run untrusted candidate tests
 on a persistent runner with organization credentials or access to production.
@@ -696,7 +697,9 @@ repository, so agents see the target issue only through lifecycle state.
   the target's dependencies there, before the agent firewall starts, and no job
   passes a registry token. While the agent runs, the firewall admits one npm
   registry, `registry.npmjs.org`. The agent runs the target's checks with the
-  installed packages, and a package that it installs never reaches a result.
+  installed packages. The checks install only the committed lockfile, so a
+  package that the agent adds never reaches them, but code that the agent
+  copies into the target is part of its result.
 - **Ignored output:** the target's `.gitignore` must ignore the output of its
   checks, such as `coverage/` and build directories. Agents run those checks,
   and the worker treats every untracked file that Git does not ignore as a
@@ -1205,9 +1208,9 @@ enables the maintenance worker. After the prerequisite is available, explicitly
 amend or revise the plan to restart affected work. When the gap is a missing
 package or a check that the agent could not run, first open the agent run and
 confirm that the `Install source dependencies without lifecycle scripts` step
-passed. The agent is told not to install packages, and a package that it
-installs never reaches a result, so a fix belongs in the source's protected
-manifests or in the registry access described in
+passed. The agent is told not to install packages, and the checks install only
+the committed lockfile, so a fix belongs in the source's protected manifests or
+in the registry access described in
 [Target Requirements](#target-requirements).
 
 ### Scoped Amendments
