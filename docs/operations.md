@@ -274,10 +274,22 @@ Requests set to read, following the
 [Copilot engine authentication guide](https://github.github.io/gh-aw/engines/copilot/).
 Read-only repository access uses the workflow token in either mode.
 
+Do not set a secret named `GH_AW_DEFAULT_OTLP_HEADERS` for the organization,
+the repository, or this environment. gh-aw reads that secret for its default
+telemetry and passes it in `OTEL_EXPORTER_OTLP_HEADERS` and
+`GH_AW_OTLP_ENDPOINTS` into the agent and threat-detection containers, so code
+in the sandbox can read it. If you must export telemetry, use a key that can
+only write telemetry and that you can rotate. See
+[Trust Boundaries and Scope](architecture.md#trust-boundaries-and-scope).
+
 The generated workflow uses sandbox containers on GitHub-hosted runners. Before
 the sandbox starts, a step installs the source's locked dependencies with
 `npm ci --ignore-scripts`, outside the agent firewall, so the agent can run the
-source's checks; the agent itself still cannot reach a package registry. Docker
+source's checks. The firewall admits GitHub hosts and one npm registry,
+`registry.npmjs.org`, so the agent can download code. The root `node_modules/`
+stays out of every result, but code that the agent copies or installs at
+another path is part of its result, so review it like other code; see
+[Trust Boundaries and Scope](architecture.md#trust-boundaries-and-scope). Docker
 is not a local development requirement. Do not run untrusted candidate tests
 on a persistent runner with organization credentials or access to production.
 
@@ -682,9 +694,12 @@ repository, so agents see the target issue only through lifecycle state.
   CodeQL for JavaScript and TypeScript. Other stacks are blocked, not waived.
 - **Registry:** every package in the target's lockfile must download from
   GitHub-hosted runners without credentials. The agent and test jobs install
-  the target's dependencies there, and no job passes a registry token. The
-  agent firewall still blocks the registry while the agent runs, so the agent
-  can run the target's checks but cannot add a package.
+  the target's dependencies there, before the agent firewall starts, and no job
+  passes a registry token. While the agent runs, the firewall admits one npm
+  registry, `registry.npmjs.org`. The agent runs the target's checks with the
+  installed packages. The checks install only the committed lockfile, so a
+  package that the agent adds never reaches them, but code that the agent
+  copies into the target is part of its result.
 - **Ignored output:** the target's `.gitignore` must ignore the output of its
   checks, such as `coverage/` and build directories. Agents run those checks,
   and the worker treats every untracked file that Git does not ignore as a
@@ -695,9 +710,12 @@ repository, so agents see the target issue only through lifecycle state.
   or c8 options, so a target `npm run verify` with weaker thresholds can pass
   while the gate fails. A coverage-ignore hint, such as `/* c8 ignore next */`,
   that hides a line that the baseline does not hide fails the gate. Hints that
-  are already on the target's default branch stay allowed. A test that changes
+  are already on the target's default branch stay allowed while they keep their
+  place or move with their whole function. A test that changes
   or deletes a file that `policy.sourcePaths` selects also fails the gate, so
-  target tests must write their data somewhere else.
+  target tests must write their data somewhere else. The gate does not isolate
+  the tests: they run as a user with passwordless `sudo`, so review target tests
+  as code that can change the gate result.
 - **Policy:** this repository's [policy](../.github/sdlc/policy.json) applies to
   every target, including source, test, docs, and protected path patterns,
   thresholds, and budgets. Lay the target out to match, or use a separate
@@ -1022,6 +1040,19 @@ match a new key, so a recovery that is active during the upgrade can get one
 more automatic attempt. The `maxJobAttempts` and `maxRepairs` budgets still
 apply.
 
+The controller now rejects `/sdlc pause` for a blocked or paused lifecycle.
+This rule adds no field, so no record changes. A record that a pause moved from
+`blocked` before the upgrade has no marker, and a writer's `/sdlc resume` can
+still return it to its stored stage one time without the retry checks. Before
+you resume a paused lifecycle after the upgrade, read the issue. If the
+lifecycle was blocked before the pause and its status comment lists a recovery
+in `waiting_approval`, `waiting_maintainer`, `exhausted`, or `rejected`, do not
+resume it. A paused status comment does not show a pending amendment, so also
+read the issue's record on the `sdlc-state` branch: `issues/<number>.json`, or
+`targets/<id>/issues/<number>.json` for a registered target. If the record has
+an `amendment` field, do not resume the lifecycle either. Use
+`/sdlc amend <feedback>`, `/sdlc revise <feedback>`, or `/sdlc cancel` instead.
+
 For an existing installation:
 
 1. Set `SDLC_ENABLED=false`. Wait for running controller and worker jobs to
@@ -1076,6 +1107,10 @@ be run manually from the Actions tab, optionally for one issue, one
 - The status comment's `Controls:` line lists only the commands that the
   current state accepts. For example, it omits `/sdlc retry` while a recovery
   record rejects it, and lists `/sdlc amend <feedback>` only after a plan approval.
+- `/sdlc pause` stops active work only. The controller rejects it for a blocked
+  or paused lifecycle, and the reply lists the commands that the state accepts.
+  Thus a pause and a resume cannot restart a stage that `/sdlc retry` rejects.
+  A pause still works while a task-local recovery waits and other ready work runs.
 - A comment from the requester or a writer that starts with `/sdlc` but matches
   no command form gets one `Command rejected:` reply with the correct form. The
   controller records the comment and does not read edited comments, so post the
@@ -1173,12 +1208,13 @@ choice follows the normal amendment path; before the first plan approval, use
 maintainer to supply the required tooling, permission, or protected-path access.
 It is never reclassified as a baseline defect based on its paths and never
 enables the maintenance worker. After the prerequisite is available, explicitly
-amend or revise the plan to restart affected work. When the gap is a package
-that the agent could not install or a check that it could not run, first open
-the agent run and confirm that the `Install source dependencies without
-lifecycle scripts` step passed. The agent cannot install packages itself, so a
-fix belongs in the source's protected manifests or in the registry access
-described in [Target Requirements](#target-requirements).
+amend or revise the plan to restart affected work. When the gap is a missing
+package or a check that the agent could not run, first open the agent run and
+confirm that the `Install source dependencies without lifecycle scripts` step
+passed. The agent is told not to install packages, and the checks install only
+the committed lockfile, so a fix belongs in the source's protected manifests or
+in the registry access described in
+[Target Requirements](#target-requirements).
 
 ### Scoped Amendments
 
@@ -1455,18 +1491,25 @@ within the repair and attempt budgets. A repair makes a new candidate commit, so
 every gate runs again.
 
 1. Read the recovery comment. Its "Test diagnostics (untrusted check data)"
-  section names the new hidden lines, the type errors, the failing tests with
+  section names the new or moved hidden lines, the type errors, the failing tests with
   their locations and first error lines, or the files with uncovered lines and
   branches and the baseline and candidate percentages. Coverage gaps that the
   candidate added come first.
 2. A `coverage.ignore` diagnostic lists the lines that a candidate hint hides
-  and the baseline does not hide. These include a new hint, a hint that moves
-  to hide other text, a copy of hidden code, and new code in an existing
-  `ignore start` range. Remove the new hints, then add
+  and the baseline does not hide at the same place. These include a new hint, a
+  hint that moves to hide other text, a copy of hidden code, new code in an
+  existing `ignore start` range, and a hint that moves with its line into other
+  code. Remove the new hints, then add
   tests that run the code or remove code that cannot run. Leave the baseline's
-  hints and the lines that they hide unchanged; they can move with their code.
-  The check compares text, not location, so it accepts a hint that moves
-  together with a line of the same text into other code.
+  hints and the lines that they hide in place. A hint can move only in a block
+  of moved lines that hides the same lines and has at least 20 letters and
+  digits of code, not comments, on its visible lines, such as a whole function.
+  Each removed baseline line supports one moved line, so a copy of a moved
+  block fails. A moved `ignore start` range with no visible lines, a move that
+  also changes the code next to the hint, and a file that changed too much to
+  align also fail. To keep such a
+  move, merge it to the default branch in a reviewed PR first, and then use
+  `/sdlc amend <feedback>`.
   A `coverage.source` diagnostic names a measured file that the candidate
   tests changed or deleted after this check, for example to add a hint or to
   remove an uncovered file. Change the tests so that they leave measured files
@@ -1488,7 +1531,9 @@ every gate runs again.
   reruns the same input once and then blocks. Repair the baseline or the
   environment through a reviewed change, then continue as in
   [Blocked Scan Repairs](#blocked-scan-repairs).
-6. The tests job runs candidate code, which can write that job's outputs. The
+6. The tests job runs candidate code, which can write that job's outputs.
+  GitHub-hosted runners give the job user passwordless `sudo`, so candidate
+  code can also change the control tools and every other file of that job. The
   result job accepts a test blocker only when the tests job failed, and only
   for a repository-wide `candidate_defect` whose diagnostics all come from
   `tests` and whose paths a coding repair may change. Other output falls back to

@@ -130,7 +130,7 @@ automatically waive a gate.
 
 The hosted agent runtime uses sandbox containers. Before the sandbox starts, the
 agent job installs the source's locked dependencies with lifecycle scripts
-disabled, so agents can run the source's checks without registry access; see
+disabled, so agents can run the source's checks without an install; see
 [Trust Boundaries and Scope](#trust-boundaries-and-scope). Local development and
 documentation rendering do not require Docker. Deterministic check jobs are
 separate Actions jobs, not additional Copilot agents.
@@ -636,7 +636,7 @@ flowchart TD
     GateStage -->|"Baseline preflight only"| GateMeasure
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
     GateStage -->|"validate"| GateInstall --> GateHints --> GateBaseline
-    GateHints -->|"Failure with each new hidden line"| GateResult
+    GateHints -->|"Failure with each new or moved hidden line"| GateResult
     GateBaseline --> GateCandidate --> GateSources --> GateCoverage
     GateSources -->|"Failure with each changed or missing file"| GateResult
     GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
@@ -681,9 +681,10 @@ The current checks include:
   c8, using test and source patterns from policy.
 - **Coverage:** at least 80% lines and 70% branches, with no permitted drop from
   the baseline. Missing tests or invalid coverage data fail validation. A
-  coverage-ignore hint that hides a line that the baseline does not hide fails
-  validation before any code runs. A test that changes or deletes a measured
-  file fails validation after the tests run.
+  coverage-ignore hint that hides a line that the baseline does not hide, or
+  that moves without the code around it, fails validation before any code runs.
+  A test that changes or deletes a measured file fails validation after the
+  tests run.
 
 On SARIF validation failure, the validator emits JSON-encoded diagnostics through
 a job output. Blocking findings include at most ten rule IDs, source locations,
@@ -752,12 +753,37 @@ forms of `ignore next` with an optional count, `c8` and `v8` `ignore start` and
 `ignore stop`, and `node:coverage disable` and `enable`. A test compares this
 parser with the pinned parser, so a c8 upgrade that changes the grammar fails
 the suite. A candidate line that a hint hides fails when the baseline does not
-hide a line with the same trimmed text. Thus existing hints can move with
-their code, but a new hint, a hint that moves to hide other text, or new code
-in an existing ignored range is a `candidate_defect`. The check compares text,
-not location, so a hint that moves together with a line of the same text into
-other code passes. A reviewer must check moved hints. Its `coverage.ignore`
-diagnostic names the file and lists every new hidden line. It sets `path` and
+hide a line with the same trimmed text. This first check counts copies, so a
+copy of a hidden line fails. For a file that passes it, the validator then
+aligns the baseline and candidate lines with Myers' line diff of the trimmed
+text, which `git diff` also uses. A hidden candidate line passes when it aligns
+with a hidden baseline line. A line that does not align passes only in a moved
+block: added lines that equal removed baseline lines, that hide the same lines,
+and that have at least 20 letters and digits of code on their visible lines,
+the minimum of `git diff --color-moved`. Comments do not count: the validator
+removes `//` and `/* */` comments before it counts. It does not parse strings,
+so a comment marker in a string only removes more text. A moved block has only
+removed and added lines, so it cannot use a line that stays in place. Each
+removed baseline line can support one added line. When two lines need the same
+baseline line, an earlier line can take another match. If no other match
+exists, the later line fails.
+
+Thus a hint can stay in place while other lines change, and it can move with its
+whole function. A new hint, a hint that moves to hide other text, new code in an
+existing ignored range, a hint that moves with its line into other code, and a
+copy of a moved block are a `candidate_defect`. A copy fails even when the
+change also deletes other hidden lines with the same text. These cases also
+fail: a moved `ignore start` range that has no visible lines, a moved hint whose
+only context is a comment, a move that also changes the code next to the hint,
+and a file that needs more than 2,000 added and removed lines to align or that
+has too many equal lines to search. The check compares places, not meaning, so
+a hint stays valid when the lines around it change in place. This includes new
+lines above a hint that end its function and start a new function around the
+hint. The hint aligns with its old place, so it passes. A reviewer must still
+check hints. To keep a move that fails, a maintainer merges it to the default
+branch in a reviewed PR, and then a `/sdlc amend <feedback>` integrates that
+baseline. Its `coverage.ignore` diagnostic names the file and lists every
+hidden line that fails. It sets `path` and
 `line` to the first one only when a coding repair may change that file. The
 validator reads the
 files before candidate code runs and keeps the SHA-256 digest of each one. The
@@ -770,8 +796,13 @@ check, because the candidate runs every baseline test: a baseline test that
 changes a measured file is a baseline failure, not a candidate defect. This
 check compares bytes after the run; it does not isolate the run. Candidate code
 can still restore a file before the check reads it, add a file that a pattern
-selects, or write the raw coverage data of c8, so human review of the tests
-stays necessary. The selection includes dot directories, the contents of a directory
+selects, or write the raw coverage data of c8. It can also change the control
+checkout, including the c8 and TypeScript modules that the gate starts.
+GitHub-hosted runners give the job user passwordless `sudo` and Docker, so
+candidate code can change any file or output of the tests job. So the test gate
+does not stop tests that attack it, and human review of the tests stays
+necessary. Issue #52 tracks a test run against a read-only snapshot. The
+selection includes dot directories, the contents of a directory
 whose name matches a pattern, and links to files, a superset of the files that
 c8 can measure. It skips `node_modules`, which c8 never measures. A file that
 no `policy.sourcePaths` pattern selects, such as a test file under `test/`, is
@@ -1021,6 +1052,10 @@ flowchart TD
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
   budgets, and rejects unresolved structured decisions or exhausted recoveries.
+  Pause rejects a blocked or paused lifecycle. A blocked lifecycle has no
+  active work, and a pause of it would let resume restart the stored stage
+  without the retry checks. The rejection lists the commands that the state
+  accepts, from the same rule as the status `Controls:` line.
 - **Late output:** interruption retains any unsettled cost identity and clears
   the active job in one state write before requesting worker cancellation.
   Late costs can be collected; late results cannot authorize their own acceptance.
@@ -1693,7 +1728,10 @@ digest-bound bundle artifact.
 Agent inference credentials belong to `sdlc-agent`; they do not grant the
 controller's repository publishing authority. The CodeQL job has scoped
 `security-events: write`, but no App token and no candidate build.
-Candidate tests run in separate jobs without either App credential. The
+Candidate tests run in separate jobs without either App credential.
+GitHub-hosted runners give the job user passwordless `sudo` and Docker, so
+candidate code controls the files, tools, and outputs of its own job; the
+result job reads those outputs only as untrusted check data. The
 optional `coverage` job also has neither credential, and it runs only baseline
 code.
 
@@ -1703,10 +1741,49 @@ firewall, with no secret, token, or expression input. It runs before any
 checkpoint is restored, so npm reads only the registered commit's manifests,
 lockfile, and `.npmrc`, which are all protected paths. No package code runs.
 The step also lists `/node_modules/` in the source repository's local Git
-exclude file, so installed files never enter a worker result, even when the
-source does not ignore them. Inside the firewall, the agent can run the
-source's checks with those packages but cannot reach a registry, so it cannot
-add or replace a package.
+exclude file, so the files that this step installs never enter a worker result,
+even when the source does not ignore them. Inside the firewall, the agent runs
+the source's checks with those packages.
+
+The agent firewall admits GitHub hosts, gh-aw's default hosts for certificates
+and Ubuntu packages, and one npm registry, `registry.npmjs.org`, where research
+reads the archives of a proposed dependency. So the agent can download a
+package or other code and run it in the sandbox. It cannot change the packages
+that the checks install: manifests, lockfiles, and `.npmrc` are protected
+paths, and the check jobs install only the committed lockfile. The local
+exclude keeps only the root `node_modules/` out of a result. Package code that
+the agent copies or installs at another path, such as a nested `node_modules/`
+or a file under `src/`, is part of the result like other code. The dependency
+audit reads only the lockfile, so it does not see such code. The gates and the
+reviewers must check it as code of the change.
+
+Code that the agent downloads runs with the agent's access, so the container
+must hold no credential. With gh-aw v0.88.7 and its firewall v0.28.14, the
+container receives the environment of the runner and the agent step except
+`COPILOT_GITHUB_TOKEN`, `GITHUB_MCP_SERVER_TOKEN`,
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `ACTIONS_ID_TOKEN_REQUEST_URL`,
+`GH_AW_MAX_AI_CREDITS`, and `MCP_GATEWAY_AGENT_ID`. Inference goes through the
+firewall's API proxy with a placeholder key, and GitHub tools go through the MCP
+gateway, so both tokens stay outside the container. The other variables are
+configuration values, such as paths, URLs, model names, limits, and the Git
+identity, with one exception. gh-aw adds its telemetry settings to every job.
+Two of them, `OTEL_EXPORTER_OTLP_HEADERS` and `GH_AW_OTLP_ENDPOINTS`, contain
+the secret `GH_AW_DEFAULT_OTLP_HEADERS`, and they also reach the
+threat-detection container. Without that secret, both hold no credential. When
+an organization, a repository, or an environment sets it, code in the containers
+can read the telemetry headers, so [sdlc-agent](operations.md#sdlc-agent) tells
+operators not to set it. A test lists the variables that contain a secret and
+reach a firewall container, so a compiler change that adds one fails the suite.
+A generated step writes the workflow token, which can read this repository and
+make Copilot requests, into the `origin` URL of `source/`. In target mode, a
+later step replaces that URL with the bundle path. In both modes, the generated
+`Clean credentials` step removes credentials from every `.git/config` under the
+workspace and `/tmp` before the agent starts, but gh-aw lets the job continue
+when that step fails. The firewall documents that it hides common credential
+files in the home directory and the Docker socket. This record comes from the
+compiled workflow and the pinned scripts, not from a live run. The firewall
+limits where data can go, not whether data leaves: GitHub and the registry
+accept writes with a credential that untrusted content supplies.
 
 Anyone who can read this repository can read target content mirrored here,
 including issue text, plans, logs, bundles, and other artifacts. The controller

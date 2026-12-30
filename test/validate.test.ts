@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { blockerSchema, policySchema } from '../src/contracts.ts';
-import { coverageFailures, hiddenLines, runTestSuite, ScannerFailure, validateAudit, validateCoverage, validateHiddenLines, validateSarif,
-  validateSecrets, validateTests } from '../src/validate.ts';
+import { alignLines, coverageFailures, hiddenLines, relocatedLines, runTestSuite, ScannerFailure, validateAudit, validateCoverage,
+  validateHiddenLines, validateSarif, validateSecrets, validateTests } from '../src/validate.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const coverage = (lines: number, branches: number) => ({ total: { lines: { pct: lines }, branches: { pct: branches } } });
@@ -606,6 +606,119 @@ test('the hint check allows what the baseline hides and reads every file that th
       ['src/text/link.ts', 1, 'A coverage-ignore hint hides 2 lines of src/text/link.ts'],
     ]);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the hint check compares where a hint hides code, not only the hidden text', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-hint-place-'));
+  try {
+    const decide = (name: string, hinted: boolean) => `export function ${name}(value: number): boolean {\n` +
+      `  if (value ${name === 'first' ? '>' : '<'} 0) return true;\n` +
+      (hinted ? '  /* c8 ignore next */\n  return false;\n' : '  return value === 0;\n') + '}\n';
+    const long = 'export function long(value: number): number {\n' +
+      Array.from({ length: 8 }, (_, index) => `  if (value === ${index}) return ${index * 2};\n`).join('') + '  return value;\n}\n';
+    const legacy = '/* c8 ignore start */\nexport const legacy = (): number => 1;\n/* c8 ignore stop */\n';
+    const sign = (hintFirst: boolean) => 'export function sign(value: number): number {\n  if (value === 0) {\n' +
+      `${hintFirst ? '    /* c8 ignore next */\n' : ''}    return 0;\n  }\n  if (Number.isNaN(value)) {\n` +
+      `${hintFirst ? '' : '    /* c8 ignore next */\n'}    return 0;\n  }\n  return Math.sign(value);\n}\n`;
+    const constants = (prefix: string) => Array.from({ length: 1100 }, (_, index) => `export const ${prefix}${index} = ${index};\n`).join('');
+    const check = (name: string, before: string, after: string) => {
+      const baseline = project(join(directory, `${name}-baseline`), { ...baselineFiles, 'src/text/place.ts': before });
+      const candidate = project(join(directory, `${name}-candidate`), { ...baselineFiles, 'src/text/place.ts': after });
+      try { validateHiddenLines(candidate, baseline, policy); } catch (error) {
+        assert.ok(error instanceof ScannerFailure);
+        return error.blocker.diagnostics.map(({ line, message }) => `${line}: ${message}`);
+      }
+      return [];
+    };
+    const elsewhere = 'that the baseline hides only at another place, without the same code around them';
+    // The reproduction from #53: the hint and its line move into another function, and the hidden text is unchanged.
+    assert.deepEqual(check('relocated', `${decide('first', true)}\n${decide('second', false)}`,
+      `${decide('first', false)}\n${decide('second', true)}`),
+    [`8: A coverage-ignore hint hides 2 lines of src/text/place.ts ${elsewhere}: lines 8-9`]);
+    // A hint that moves to another line with the same text hides a line that the baseline shows.
+    assert.deepEqual(check('neighbour', sign(true), sign(false)),
+      [`6: A coverage-ignore hint hides 2 lines of src/text/place.ts ${elsewhere}: lines 6-7`]);
+    // A function that moves as a whole keeps its hint, but a fully hidden range has no visible code to show the move.
+    assert.deepEqual(check('function', `${decide('first', true)}\n${long}`, `${long}\n${decide('first', true)}`), []);
+    assert.deepEqual(check('range', `${legacy}\n${long}`, `${long}\n${legacy}`),
+      [`13: A coverage-ignore hint hides 3 lines of src/text/place.ts ${elsewhere}: lines 13-15`]);
+    // Hints in a file that changed beyond the alignment limit fail closed.
+    assert.deepEqual(check('rewritten', `${decide('first', true)}${constants('a')}`, `${constants('b')}${decide('first', true)}`),
+      ['1103: A coverage-ignore hint hides 2 lines of src/text/place.ts in a file that changed too much to compare the places ' +
+        'of its hidden lines with the baseline: lines 1103-1104']);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a moved block keeps its hint only with enough visible code, not comments, the same hidden lines, only moved lines, ' +
+  'and its own baseline lines', () => {
+  const anchor = 'export function anchor(value: number): number {\n  const doubled = value * 2;\n  const tripled = value * 3;\n' +
+    '  return doubled + tripled;\n}\n';
+  const block = (name: string) => `/* c8 ignore next */\nreturn false;\nconst ${name} = 1;\n`;
+  // `const abcdefghijklmn = 1;` has 20 letters and digits, the minimum; one letter fewer is not enough.
+  assert.deepEqual(relocatedLines(`${anchor}${block('abcdefghijklmn')}`, `${block('abcdefghijklmn')}${anchor}`), []);
+  assert.deepEqual(relocatedLines(`${anchor}${block('abcdefghijklm')}`, `${block('abcdefghijklm')}${anchor}`), [1, 2]);
+  // Comments are not code: a trailing comment, a comment line, and the lines of a block comment add no letters or digits.
+  const commented = (text: string) => `/* c8 ignore next */\nreturn false;\n${text}`;
+  for (const [text, expected] of [['const abcdefghijklmn = 1; // a note\n', []],
+    ['const abcdefghijklm = 1; // a longer note that has many more letters\n', [1, 2]],
+    ['// The platform never reports this state during normal operation.\n', [1, 2]],
+    ['/* A disabled value:\nconst disabledContextValue = 1234567890; */\n', [1, 2]], ['/*/ const disabledContextValue = 1234567890; */\n', [1, 2]]] as const) {
+    assert.deepEqual(relocatedLines(`${anchor}${commented(text)}`, `${commented(text)}${anchor}`), expected, text);
+  }
+  // The visible line after the moved hint was hidden in the baseline, so it is not part of the moved block.
+  const context = 'const visibleContextValue = 1234567890;\n';
+  assert.deepEqual(relocatedLines(`${anchor}/* c8 ignore start */\nreturn false;\n${context}/* c8 ignore stop */\n`,
+    `/* c8 ignore next */\nreturn false;\n${context}${anchor}`), [1, 2]);
+  // A moved block has only removed and added lines. It cannot use a visible line that stays in place on either side, and
+  // a copy of hidden lines beside the unchanged original is not a move.
+  const hint = '/* c8 ignore next */\nreturn false;\n';
+  assert.deepEqual(relocatedLines(`${anchor}${context}${hint}`, `${context}${hint}${anchor}${context}`), [2, 3]);
+  assert.deepEqual(relocatedLines(`${context}${anchor}${hint}${context}`, `${hint}${context}${anchor}`), [1, 2]);
+  assert.deepEqual(relocatedLines(`${anchor}${context}${hint}`, `${context}${hint}${anchor}const changedValue = 0;\n${hint}`), [2, 3]);
+  // Each removed baseline line supports one added line. A copy of a moved block fails, and the earlier copy keeps the
+  // move, even when the baseline also loses other hidden lines with the same text.
+  const anchors = Array.from({ length: 12 }, (_, index) => `export const anchorValue${index} = ${index};\n`).join('');
+  const hinted = (name: string, line: string) => `export function ${name}(value: number): boolean {\n${line}\n${hint}}\n`;
+  assert.deepEqual(relocatedLines(`${hinted('other', 'if (value) return true;')}${hinted('moved', context.trim())}${anchors}`,
+    `${anchors}${hinted('first', context.trim())}${hinted('second', context.trim())}`), [20, 21]);
+  // The first added block can move from either removed block, and the second only from the first one. The first block
+  // gives up its match, so both moves pass.
+  const [alpha, omega] = ['const alphaContextValue = 1;\n', 'const omegaContextValue = 2;\n'];
+  assert.deepEqual(relocatedLines(`${alpha}${hint}${omega}separatorOne();\n${alpha}${hint}const baselineTrailingValue = 3;\n${anchors}`,
+    `${anchors}${alpha}${hint}const candidateTrailingValue = 4;\nseparatorTwo();\nconst candidateLeadingValue = 5;\n${hint}${omega}`), []);
+  // Many equal hidden lines on both sides of a longer anchor exceed the moved-block search limit.
+  const equal = `/* c8 ignore start */\n${'return;\n'.repeat(990)}/* c8 ignore stop */\n`;
+  const long = Array.from({ length: 1000 }, (_, index) => `export const anchor${index} = ${index};\n`).join('');
+  assert.equal(relocatedLines(`${long}${equal}`, `${equal}${long}`), undefined);
+});
+
+test('line alignment finds a longest common subsequence and stops at its edit limit', () => {
+  let seed = 0x2545f491;
+  const random = (limit: number) => {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    return (seed >>> 0) % limit;
+  };
+  const lines = (size: number) => Array.from({ length: size }, () => 'abcd'[random(4)]!);
+  for (let round = 0; round < 300; round += 1) {
+    const [before, after] = [lines(random(12)), lines(random(12))];
+    const pairs = [...alignLines(before, after)!].flatMap((from, to) => from < 0 ? [] : [[from, to] as const]);
+    pairs.forEach(([from, to], index) => {
+      assert.equal(before[from], after[to]);
+      if (index) assert.ok(from > pairs[index - 1]![0] && to > pairs[index - 1]![1]);
+    });
+    const longest = Array.from({ length: before.length + 1 }, () => new Array<number>(after.length + 1).fill(0));
+    for (let from = before.length - 1; from >= 0; from -= 1) {
+      for (let to = after.length - 1; to >= 0; to -= 1) {
+        longest[from]![to] = before[from] === after[to] ? longest[from + 1]![to + 1]! + 1
+          : Math.max(longest[from + 1]![to]!, longest[from]![to + 1]!);
+      }
+    }
+    assert.equal(pairs.length, longest[0]![0], JSON.stringify([before, after]));
+  }
+  assert.equal(alignLines(['x', 'a', 'b', 'y'], ['x', 'c', 'd', 'y'], 3), undefined);
+  assert.deepEqual([...alignLines(['x', 'a', 'b', 'y'], ['x', 'c', 'd', 'y'], 4)!], [0, -1, -1, 3]);
+  // A pure addition needs no search, so the limit does not apply to it.
+  assert.deepEqual([...alignLines(['x'], ['x', 'a', 'b', 'c', 'd'], 3)!], [0, -1, -1, -1, -1]);
 });
 
 test('the baseline entry point measures only the baseline and outputs its numbers for agents', () => {

@@ -412,29 +412,176 @@ function measuredSources(checkout: string, policy: Policy): string[] {
 
 const sha256 = (content: Uint8Array) => createHash('sha256').update(content).digest('hex');
 
-// A static check before any code runs. A line that the baseline hides stays allowed while its text is unchanged; any
-// other hidden line hides candidate code from the gate. It returns the digest of each file that it read.
+const lineTexts = (content: string) => content.split(/(?<=\r?\n)/u).map(line => line.trim());
+
+// The text of each line without `//` and `/* */` comments, so a comment cannot count as the code around a moved hint.
+// Strings are not parsed: a comment marker in a string removes more text, which can only make the check stricter.
+function codeTexts(content: string): string[] {
+  let comment = false;
+  return content.split(/(?<=\r?\n)/u).map(line => {
+    let code = '';
+    for (let index = 0; index < line.length; index += 1) {
+      if (comment) {
+        if (line.startsWith('*/', index)) [comment, index] = [false, index + 1];
+      } else if (line.startsWith('/*', index)) [comment, index] = [true, index + 1];
+      else if (line.startsWith('//', index)) break;
+      else code += line[index];
+    }
+    return code;
+  });
+}
+
+// Myers' O(ND) diff, as git diff uses. It returns the baseline index that each candidate line aligns with, or -1. It
+// returns undefined when the changed lines need more than `limit` additions and removals, so the caller fails closed.
+export function alignLines(baseline: string[], candidate: string[], limit = 2000): Int32Array | undefined {
+  const aligned = new Int32Array(candidate.length).fill(-1);
+  let start = 0;
+  while (start < baseline.length && start < candidate.length && baseline[start] === candidate[start]) {
+    aligned[start] = start;
+    start += 1;
+  }
+  let [endBaseline, endCandidate] = [baseline.length, candidate.length];
+  while (endBaseline > start && endCandidate > start && baseline[endBaseline - 1] === candidate[endCandidate - 1]) {
+    endBaseline -= 1;
+    endCandidate -= 1;
+    aligned[endCandidate] = endBaseline;
+  }
+  const [n, m] = [endBaseline - start, endCandidate - start];
+  if (!n || !m) return aligned;
+  const bound = Math.min(n + m, limit);
+  const offset = bound + 1;
+  const furthest = new Int32Array(2 * bound + 3);
+  // Each step keeps only the diagonals that the next step can read, so memory grows with the square of the edits only.
+  const trace: Int32Array[] = [];
+  for (let edits = 0; edits <= bound; edits += 1) {
+    trace.push(furthest.slice(offset - edits - 1, offset + edits + 2));
+    for (let k = -edits; k <= edits; k += 2) {
+      let x = k === -edits || (k !== edits && furthest[offset + k - 1]! < furthest[offset + k + 1]!)
+        ? furthest[offset + k + 1]! : furthest[offset + k - 1]! + 1;
+      let y = x - k;
+      while (x < n && y < m && baseline[start + x] === candidate[start + y]) {
+        x += 1;
+        y += 1;
+      }
+      furthest[offset + k] = x;
+      if (x < n || y < m) continue;
+      for (let step = edits; step >= 0; step -= 1) {
+        const window = trace[step]!;
+        const at = (diagonal: number) => window[diagonal + step + 1]!;
+        const diagonal = x - y;
+        const previous = diagonal === -step || (diagonal !== step && at(diagonal - 1) < at(diagonal + 1)) ? diagonal + 1 : diagonal - 1;
+        const [previousX, previousY] = [at(previous), at(previous) - previous];
+        while (x > previousX && y > previousY) {
+          x -= 1;
+          y -= 1;
+          aligned[start + y] = start + x;
+        }
+        [x, y] = [previousX, previousY];
+      }
+      return aligned;
+    }
+  }
+  return undefined;
+}
+
+// A hidden candidate line keeps its place when it aligns with a hidden baseline line. Otherwise it can only move in a
+// block: added lines that equal removed baseline lines, hide the same lines, and keep at least 20 letters and digits of
+// code, not comments, on their visible lines, the minimum of git diff --color-moved. Each removed baseline line can
+// support one added line, so a copy of a moved block fails. Returns every other hidden line, or undefined when the files
+// differ too much to compare.
+export function relocatedLines(baseline: string, candidate: string): number[] | undefined {
+  const [before, after] = [lineTexts(baseline), lineTexts(candidate)];
+  const [hiddenBefore, hiddenAfter] = [hiddenLines(baseline), hiddenLines(candidate)];
+  const aligned = alignLines(before, after);
+  if (!aligned) return undefined;
+  const code = codeTexts(candidate);
+  const kept = new Uint8Array(before.length);
+  for (const index of aligned) if (index >= 0) kept[index] = 1;
+  const removed = new Map<string, number[]>();
+  for (const [line, text] of hiddenBefore) {
+    if (kept[line - 1]) continue;
+    const lines = removed.get(text);
+    if (lines) lines.push(line - 1);
+    else removed.set(text, [line - 1]);
+  }
+  let work = 0;
+  const pair = (from: number, to: number) => {
+    work += 1;
+    return work <= 1_000_000 && from >= 0 && to >= 0 && from < before.length && to < after.length && !kept[from] &&
+      aligned[to]! < 0 && before[from] === after[to] && hiddenBefore.has(from + 1) === hiddenAfter.has(to + 1);
+  };
+  const moved = (from: number, to: number) => {
+    let [first, last] = [0, 0];
+    while (pair(from - first - 1, to - first - 1)) first += 1;
+    while (pair(from + last + 1, to + last + 1)) last += 1;
+    let context = 0;
+    for (let index = to - first; index <= to + last; index += 1) {
+      if (!hiddenAfter.has(index + 1)) context += code[index]!.replace(/[^\p{L}\p{N}]/gu, '').length;
+    }
+    return context >= 20;
+  };
+  const known = new Map<number, boolean>();
+  const movable = (from: number, to: number) => {
+    const key = from * after.length + to;
+    if (!known.has(key)) known.set(key, moved(from, to));
+    return known.get(key)!;
+  };
+  // Augmenting paths match each added hidden line to its own removed baseline line: an earlier line can take another
+  // match so that a later line gets one. A line keeps its match, so when lines compete, the later lines fail.
+  const owner = new Map<number, number>();
+  const match = (to: number, tried: Set<number>): boolean => {
+    for (const from of removed.get(after[to]!) ?? []) {
+      work += 1;
+      if (work > 1_000_000) return false;
+      if (tried.has(from) || !movable(from, to)) continue;
+      tried.add(from);
+      const other = owner.get(from);
+      if (other === undefined || match(other, tried)) {
+        owner.set(from, to);
+        return true;
+      }
+    }
+    return false;
+  };
+  const relocated = [...hiddenAfter.keys()].filter(line => {
+    const found = aligned[line - 1]!;
+    if (found >= 0) return !hiddenBefore.has(found + 1);
+    return !match(line - 1, new Set());
+  });
+  // Many equal lines can make the search quadratic in each direction; past the limit, the result is not trusted.
+  return work > 1_000_000 ? undefined : relocated;
+}
+
+// A static check before any code runs. A candidate line that a hint hides must have the text of a line that the baseline
+// hides, and it must keep its place or move with the code around it; any other hidden line hides candidate code from
+// the gate. It returns the digest of each file that it read.
 export function validateHiddenLines(candidate: string, baseline: string, policy: Policy): Map<string, string> {
   const diagnostics: Diagnostic[] = [];
   const digests = new Map<string, string>();
   for (const path of measuredSources(candidate, policy)) {
     const content = readFileSync(join(candidate, path));
     digests.set(path, sha256(content));
-    const hidden = hiddenLines(content.toString('utf8'));
+    const text = content.toString('utf8');
+    const hidden = hiddenLines(text);
     if (!hidden.size) continue;
+    let previous = '';
+    try { previous = readFileSync(join(baseline, path), 'utf8'); } catch { /* A file that the baseline lacks hides no allowed line. */ }
     const allowed = new Map<string, number>();
-    try {
-      for (const text of hiddenLines(readFileSync(join(baseline, path), 'utf8')).values()) allowed.set(text, (allowed.get(text) ?? 0) + 1);
-    } catch { /* A file that the baseline lacks hides no allowed line. */ }
-    const added = [...hidden].filter(([, text]) => {
-      const available = allowed.get(text) ?? 0;
-      allowed.set(text, available - 1);
+    for (const line of hiddenLines(previous).values()) allowed.set(line, (allowed.get(line) ?? 0) + 1);
+    const added = [...hidden].filter(([, line]) => {
+      const available = allowed.get(line) ?? 0;
+      allowed.set(line, available - 1);
       return available < 1;
     }).map(([line]) => line);
-    if (!added.length) continue;
-    diagnostics.push({ tool: 'tests', ruleId: 'coverage.ignore', ...(isRepairableSourcePath(path, policy) ? { path, line: added[0]! } : {}),
-      message: clean(`A coverage-ignore hint hides ${count(added.length, 'line')} of ${path} that the baseline does not hide: ` +
-        `lines ${ranges(added)}`, 1000) });
+    const relocated = added.length || text === previous ? [] : relocatedLines(previous, text);
+    const lines = added.length ? added : relocated ?? [...hidden.keys()];
+    if (!lines.length) continue;
+    diagnostics.push({ tool: 'tests', ruleId: 'coverage.ignore', ...(isRepairableSourcePath(path, policy) ? { path, line: lines[0]! } : {}),
+      message: clean(`A coverage-ignore hint hides ${count(lines.length, 'line')} of ${path} ` + (added.length
+        ? 'that the baseline does not hide'
+        : relocated ? 'that the baseline hides only at another place, without the same code around them'
+          : 'in a file that changed too much to compare the places of its hidden lines with the baseline') +
+        `: lines ${ranges(lines)}`, 1000) });
   }
   if (diagnostics.length) throw checkFailure(`Coverage-ignore hints hide candidate lines in ${count(diagnostics.length, 'file')}`,
     diagnostics, diagnostics.length, 'A coverage-ignore hint must not hide a line that the baseline does not hide',

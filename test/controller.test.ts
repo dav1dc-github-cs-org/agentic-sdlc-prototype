@@ -295,6 +295,11 @@ test('status controls list only the commands that the current state accepts', as
   platform.reply('/sdlc pause');
   await controller.tick(123);
   assert.equal(controls(platform), 'Controls: `/sdlc resume` (maintainer), `/sdlc revise <feedback>`, `/sdlc cancel`.');
+  platform.reply('/sdlc pause');
+  await controller.tick(123);
+  assert.equal(platform.outputs.get(`comment:${platform.messages.at(-1)!.id}`),
+    'Command rejected: Lifecycle is already paused. Controls: `/sdlc resume` (maintainer), `/sdlc revise <feedback>`, `/sdlc cancel`.');
+  assert.equal(platform.stored!.state.resumePhase, 'awaiting_approval');
   const approved = await coding();
   approved.platform.patch(state => { state.phase = 'blocked'; state.resumePhase = 'coding'; });
   await approved.controller.tick(123);
@@ -1997,6 +2002,89 @@ test('pause discards in-flight results; only a maintainer can resume', async () 
   assert.equal(platform.stored!.state.phase, 'paused');
   platform.reply('/sdlc resume', 'maintainer'); await controller.tick(123);
   assert.notEqual(platform.stored!.state.job!.id, job.id);
+});
+
+test('pause and resume cannot restart a blocked lifecycle that retry refuses', async () => {
+  const credential = 'Potential github-pat credential at src/config.ts:3';
+  const secret = { category: 'capability_gap' as const, scope: 'repository' as const, paths: ['src/config.ts'],
+    constraint: 'Secret scanning must find no credentials in the scanned source', remedies: ['Revoke or rotate each exposed credential'],
+    diagnostics: [{ tool: 'secrets' as const, ruleId: 'github-pat', path: 'src/config.ts', line: 3, message: credential }] };
+  const blockedRecovery = async (status?: 'waiting_approval' | 'exhausted' | 'rejected') => {
+    const context = await coding();
+    context.platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'First' }] }); await context.controller.tick(123);
+    context.platform.finish({ changes: [{ path: 'src/text/cut.ts', content: 'Both tasks' }] }); await context.controller.tick(123);
+    context.platform.finish({ outcome: 'changes_requested', blocker: secret,
+      summary: `Required checks failed or did not run: security.\n\nSecurity scan diagnostics (untrusted scanner data):\n${credential}` }, 'failure');
+    await context.controller.tick(123);
+    if (status) context.platform.patch(state => { state.recoveries![0]!.status = status; });
+    return context;
+  };
+  const recoveryRefusal = 'Command rejected: Recovery requires a changed remedy or an approved amendment; retry cannot change its authority';
+  const cases = [
+    { reason: 'waiting_maintainer', setup: () => blockedRecovery(), retry: recoveryRefusal },
+    { reason: 'waiting_approval', setup: () => blockedRecovery('waiting_approval'), retry: recoveryRefusal },
+    { reason: 'exhausted', setup: () => blockedRecovery('exhausted'), retry: recoveryRefusal },
+    { reason: 'rejected', setup: () => blockedRecovery('rejected'), retry: recoveryRefusal },
+    { reason: 'pending amendment', retry: 'Command rejected: An amendment must complete before execution can resume', setup: async () => {
+      const context = await coding();
+      context.platform.reply('/sdlc amend Add a third part.');
+      await context.controller.tick(123);
+      context.platform.patch(state => { state.phase = 'blocked'; state.resumePhase = 'amending'; state.job = undefined; });
+      return context;
+    } },
+  ];
+  for (const { reason, setup, retry } of cases) {
+    const { platform, controller } = await setup();
+    const before = platform.stored!.state;
+    assert.equal(before.phase, 'blocked', reason);
+    const dispatched = platform.dispatched.length;
+    platform.reply('/sdlc retry', 'maintainer');
+    platform.reply('/sdlc pause');
+    platform.reply('/sdlc resume', 'maintainer');
+    await controller.tick(123);
+    const after = platform.stored!.state;
+    assert.equal(after.phase, 'blocked', reason);
+    assert.equal(after.resumePhase, before.resumePhase, reason);
+    assert.equal(after.job, undefined, reason);
+    assert.equal(platform.dispatched.length, dispatched, reason);
+    const replies = platform.messages.slice(-3).map(message => platform.outputs.get(`comment:${message.id}`));
+    assert.deepEqual(replies, [retry,
+      'Command rejected: A blocked lifecycle has no active work to pause. Controls: `/sdlc amend <feedback>`, `/sdlc revise <feedback>`, `/sdlc cancel`.',
+      'Command rejected: Lifecycle is not paused'], reason);
+  }
+});
+
+test('pause and resume keep unrelated ready work running while a task-local recovery waits', async () => {
+  const { platform, controller } = await planned();
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  platform.finish({ tasks: [
+    { id: 'first', title: 'First task', description: 'Independent', acceptance: ['Works'], dependsOn: [] },
+    { id: 'second', title: 'Second task', description: 'Also independent', acceptance: ['Works'], dependsOn: [] },
+  ] });
+  await controller.tick(123);
+  const stuck = platform.stored!.state.job!.taskId;
+  const blocker = { category: 'baseline_defect' as const, scope: 'task' as const, paths: ['test/feature/new.test.ts'],
+    constraint: 'A new feature test was mistaken for an immutable baseline', diagnostics: [], remedies: ['Repair the new test'] };
+  platform.finish({ outcome: 'blocked', blocker });
+  await controller.tick(123);
+  platform.finish({ outcome: 'blocked', blocker });
+  await controller.tick(123);
+  const waiting = platform.stored!.state;
+  assert.equal(waiting.phase, 'coding');
+  assert.equal(waiting.recoveries![0]!.status, 'exhausted');
+  assert.ok(waiting.job && waiting.job.taskId !== stuck);
+  platform.reply('/sdlc pause');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'paused');
+  const dispatched = platform.dispatched.length;
+  platform.reply('/sdlc resume', 'maintainer');
+  await controller.tick(123);
+  const resumed = platform.stored!.state;
+  assert.equal(resumed.phase, 'coding');
+  assert.equal(platform.dispatched.length, dispatched + 1);
+  assert.equal(resumed.job!.taskId, waiting.job.taskId);
+  assert.equal(resumed.recoveries![0]!.status, 'exhausted');
 });
 
 test('issue edits and trusted revision drift stop execution until replanning', async () => {
