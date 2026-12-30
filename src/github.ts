@@ -794,11 +794,43 @@ export class GitHub implements Platform {
     const updated = await this.draftMutation(pull.id, draft);
     if (updated?.isDraft === draft && updated.headRefOid === pull.headSha) return;
     // A push between the check and the mutation must not leave an ungated head ready for review.
-    if (!draft && updated?.isDraft === false) await this.draftMutation(pull.id, true);
+    if (!draft && updated?.isDraft === false) {
+      const restored = await this.draftMutation(pull.id, true);
+      if (restored?.isDraft !== true || restored.headRefOid !== updated.headRefOid) {
+        throw new Error('The PR draft rollback was not confirmed');
+      }
+    }
     throw new Error('The PR draft transition was not confirmed');
   }
 
-  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean):
+  private async reopenThread(id: string): Promise<void> {
+    const result = await this.api.graphql<{ unresolveReviewThread: { thread: { isResolved: boolean } } }>(
+      'mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }', { id });
+    if (result.unresolveReviewThread.thread.isResolved !== false) throw new Error('Thread reopening was not confirmed');
+  }
+
+  async retryReopen(pull: FeaturePull, thread: FeedbackThread): Promise<void> {
+    type Thread = { isResolved: boolean; resolvedBy: { login: string } | null; pullRequest: { id: string };
+      comments: { nodes: { fullDatabaseId: string }[] } };
+    let node: Thread | null;
+    try {
+      ({ node } = await this.api.graphql<{ node: Thread | null }>(`query($id: ID!) {
+        node(id: $id) { ... on PullRequestReviewThread {
+          isResolved resolvedBy { login } pullRequest { id } comments(first: 1) { nodes { fullDatabaseId } }
+        } }
+      }`, { id: thread.id }));
+    } catch (error) {
+      if (notFound(error)) return;
+      throw error;
+    }
+    // Do not undo a later human resolution or act on a replacement comment.
+    if (!node || !node.isResolved || node.resolvedBy && node.resolvedBy.login !== this.botLogin) return;
+    if (node.pullRequest.id !== pull.id) throw new Error('The PR binding changed before reopening the thread');
+    if (Number(node.comments.nodes[0]?.fullDatabaseId) !== thread.commentId) return;
+    await this.reopenThread(thread.id);
+  }
+
+  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean, beforeReopen?: () => Promise<void>):
   Promise<{ replied: boolean; resolved: boolean; skipped?: boolean }> {
     const round = state.prFeedback!;
     const marker = `<!-- sdlc:feedback:r${round.round}:${thread.id} -->`;
@@ -849,8 +881,8 @@ export class GitHub implements Platform {
       if (pullRequest.state !== 'OPEN' || pullRequest.headRefOid !== state.headSha) {
         // A push before the resolution leaves the fix unverified on the new head, so the thread stays open.
         if (isResolved) {
-          await this.api.graphql('mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }',
-            { id: thread.id });
+          await beforeReopen?.();
+          await this.reopenThread(thread.id);
         }
         throw new Error('The PR head changed before thread resolution');
       }

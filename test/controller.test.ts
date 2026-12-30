@@ -165,7 +165,10 @@ class FakePlatform implements Platform {
     this.draft = draft;
     this.feedbackEvents.push(draft ? 'draft' : 'ready');
   }
-  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean) {
+  async retryReopen(_pull: FeaturePull, thread: FeedbackThread) {
+    if (this.resolutions.delete(thread.id)) this.feedbackEvents.push(`reopen:${thread.id}`);
+  }
+  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean, _beforeReopen: () => Promise<void>) {
     assert.ok(!this.draft);
     if (this.deletedThreads.has(thread.id)) return { replied: false, resolved: false, skipped: true };
     const key = `${state.prFeedback!.round}:${thread.id}`;
@@ -3191,6 +3194,97 @@ test('closed and merged PRs and a changed trusted revision interrupt a feedback 
     assert.deepEqual(platform.feedbackEvents, []);
     assert.doesNotMatch(platform.outputs.get('status')!, /\/sdlc (amend|revise)/);
   }
+});
+
+async function beforeFeedbackReady() {
+  const { platform, controller, triage } = await beforePublication();
+  platform.threads = [thread(1)];
+  await controller.tick(123);
+  triage([verdict('F1', 'fix')]);
+  await controller.tick(123);
+  platform.finish({ changes: [{ path: 'apps/feature.ts', content: 'Fixed' }] });
+  await controller.tick(123);
+  for (const stage of gates) {
+    platform.finish();
+    if (stage !== 'review') await controller.tick(123);
+  }
+  return { platform, controller };
+}
+
+test('an interrupted ready rollback must restore the draft before discarding the round', async () => {
+  const { platform, controller } = await beforeFeedbackReady();
+  const setDraft = platform.setDraft.bind(platform);
+  platform.setDraft = async (pull, draft) => {
+    assert.equal(draft, false);
+    await setDraft(pull, draft);
+    platform.head = 'd'.repeat(40);
+    throw new RetryablePlatformError('Draft rollback unavailable');
+  };
+  await assert.rejects(controller.tick(123), /Draft rollback unavailable/);
+  assert.equal(platform.draft, false);
+  const restart = new Controller(platform, controller.policy, controller.clock);
+  platform.patch(state => { state.prFeedback!.pendingReady!.pullId = 'PR_other'; });
+  await assert.rejects(restart.tick(123), /does not match the repaired PR/);
+  platform.patch(state => { state.prFeedback!.pendingReady!.pullId = 'PR_126'; });
+  platform.setDraft = async () => { throw new RetryablePlatformError('Still unavailable'); };
+  await assert.rejects(restart.tick(123), /Still unavailable/);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'replying');
+  assert.equal(platform.stored!.state.prFeedback!.findings.length, 1);
+  platform.setDraft = async () => {};
+  await assert.rejects(restart.tick(123), /draft rollback was not confirmed/);
+  platform.setDraft = setDraft;
+  await restart.tick(123);
+  await restart.tick(123);
+  assert.equal(platform.draft, true);
+  assert.deepEqual(platform.feedbackEvents, ['draft', 'push', 'publish', 'ready', 'draft']);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+  assert.deepEqual(platform.stored!.state.prFeedback!.findings, []);
+  assert.match(platform.outputs.get('status')!, /head changed.+discarded/);
+});
+
+test('an outside push after confirmed readiness does not roll back a completed transition', async () => {
+  const { platform, controller } = await beforeFeedbackReady();
+  platform.loseReply = true;
+  await assert.rejects(controller.tick(123), /Lost feedback reply/);
+  platform.head = 'd'.repeat(40);
+  await controller.tick(123);
+  assert.deepEqual(platform.feedbackEvents, ['draft', 'push', 'publish', 'ready', 'reply:T1']);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+});
+
+test('a lost ready response on the gated commit does not repeat the transition', async () => {
+  const { platform, controller } = await beforeFeedbackReady();
+  const setDraft = platform.setDraft.bind(platform);
+  platform.setDraft = async (pull, draft) => {
+    await setDraft(pull, draft);
+    throw new RetryablePlatformError('Lost ready response');
+  };
+  await assert.rejects(controller.tick(123), /Lost ready response/);
+  await controller.tick(123);
+  assert.deepEqual(platform.feedbackEvents, ['draft', 'push', 'publish', 'ready', 'reply:T1', 'resolve:T1']);
+  assert.equal(platform.stored!.state.prFeedback!.pendingReady, undefined);
+});
+
+test('a failed reopen after a push during resolution is retried before discard, without another reply', async () => {
+  const { platform, controller } = await beforeFeedbackReady();
+  const respond = platform.respondToThread.bind(platform);
+  platform.respondToThread = async (state, thread, body, resolve, beforeReopen) => {
+    await respond(state, thread, body, resolve, beforeReopen);
+    platform.head = 'd'.repeat(40);
+    await beforeReopen();
+    throw new RetryablePlatformError('Reopen unavailable');
+  };
+  await assert.rejects(controller.tick(123), /Reopen unavailable/);
+  assert.ok(platform.resolutions.has('T1'));
+  platform.patch(state => { state.prFeedback!.pendingReopen!.commentId = 2; });
+  await assert.rejects(controller.tick(123), /does not belong to this feedback round/);
+  platform.patch(state => { state.prFeedback!.pendingReopen!.commentId = 1; });
+  await controller.tick(123);
+  await controller.tick(123);
+  assert.equal(platform.resolutions.size, 0);
+  assert.deepEqual(platform.feedbackEvents, ['draft', 'push', 'publish', 'ready', 'reply:T1', 'resolve:T1', 'reopen:T1']);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+  assert.equal(platform.stored!.state.prFeedback!.pendingReopen, undefined);
 });
 
 test('a lost push and reply acknowledgement resume the same gated round without repeating mutations', async () => {

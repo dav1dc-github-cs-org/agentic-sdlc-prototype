@@ -637,7 +637,9 @@ The controller makes the original PR a draft before pushing fixes. The
 new head needs all six gates, a new advisory review with the round summary,
 and `SDLC / Complete` before the controller marks the PR ready. It checks the
 head again immediately before the ready change. If a push lands during that
-change, the PR returns to draft. The PR body
+change, the controller restores draft status. If the request fails or its
+result is unknown, the next run checks the same PR. It retries the rollback
+if the changed head is still ready. The PR body
 still describes the commit and costs at creation. Read the new review for
 CodeQL verdicts, which have no thread. Check the issue for current costs.
 
@@ -647,6 +649,7 @@ the evidence. An `out_of_scope` reply suggests a separate issue. A `duplicate`
 refers to its primary finding. Only fixed Copilot threads and duplicates of
 fixed and resolved Copilot findings qualify for automatic resolution.
 If a push lands during a resolution, the controller reopens the thread.
+On retry it checks the original thread and skips a later human resolution.
 A thread deleted or changed after collection gets no reply. The status
 counts it, and the other replies continue.
 No verdict dismisses an alert or suppresses a scanner result.
@@ -659,7 +662,7 @@ No verdict dismisses an alert or suppresses a scanner result.
 | `pipeline_codeql` incomplete | Inspect the registered scan's `advisories` output. A missing receipt is not a confirmed empty list. Do not substitute an unrelated scan. |
 | No next command | Check `pr_open`, the active round, `maxRounds`, and the PR head. A new review does not restart the controller. |
 | Not the original controller-owned PR | The PR author, feature marker at the start of the body, branch or base changed. The controller refuses `/sdlc address` and blocks an active round. Restore the PR, then a writer can use `/sdlc retry`. |
-| Outside push | The controller discards the findings and stops. Continue through human review. Do not copy the old check to the new commit. |
+| Outside push | The controller completes any pending rollback before it discards the findings. If GitHub cannot confirm the rollback, let the next run retry. Do not merge the new head on the strength of the old check. |
 | Copilot threads with no reply | The status counts threads deleted or changed after collection. The controller does not reply to them. |
 | Blocked while the PR is a draft | Inspect the gate and remaining budgets. If the attempt or repair limit exhausts a gate repair, a writer can use `/sdlc retry` to resume `coding` with the same scope. The new head has no completion check. Do not mark the PR ready to bypass the gates. |
 | Changed scope, trusted paths, or required baseline repair | Handle the prerequisite separately. Feedback cannot amend the published plan or change the baseline. Retry cannot override these checks. |
@@ -1137,6 +1140,7 @@ lockfile together. Preserve these readers in any rollback.
 
 PR feedback adds optional `prFeedback`, scan evidence `advisories`, the
 `triaging` phase, and job purpose `pr_feedback` with `findingsHash` to version 2.
+The optional `pendingReady` and `pendingReopen` fields are part of that round.
 Version 1 rejects `prFeedback`. Records without it load unchanged. Enabling
 the policy does not start automatic rounds on existing PRs or reconstruct
 old advisory receipts. Drain old runs before deploying the controller,

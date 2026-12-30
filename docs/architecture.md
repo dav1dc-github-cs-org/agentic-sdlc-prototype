@@ -260,7 +260,8 @@ flowchart TD
     ProcTriage -->|"No fixes"| ProcReply
     ProcTriage -->|"Accepted fixes only"| ProcDraft --> ProcCode
     ProcTriage -->|"Invalid or stale result"| ProcBlocked
-    ProcPublish -->|"Feedback repair: all gates pass on the new head"| ProcReady --> ProcReply --> ProcPR
+    ProcPublish -->|"Feedback repair: all gates pass on the new head"| ProcReady
+    ProcReady -->|"Confirmed on the gated head"| ProcReply --> ProcPR
     ProcHuman -->|"Human merges"| ProcMerged
     ProcHuman -->|"Closed without merging"| ProcCancelled
 ```
@@ -335,8 +336,11 @@ read commands from PR comments.
    After a change, select the first missing current-head gate until all six
    pass. Publish the verdict summary in the new advisory review. Confirm
    `SDLC / Complete` on the new head (H2) before marking the PR ready.
-   Recheck the head immediately before that mutation. If the mutation reports
-   another head, return the PR to draft.
+   Save the PR ID and H2 before the ready request. Recheck the head immediately
+   before that mutation. If the mutation reports another head, return the PR
+   to draft. A later run can confirm readiness on H2 without repeating the
+   request. Clear the pending request before replying, so an outside push
+   after successful publication cannot trigger a draft rollback.
 5. **Reply once.** Recheck the PR, original bot comment and review commit.
    A repair can make a thread outdated; this does not change its identity.
    A changed PR or head stops replies. Skip and record a thread that was
@@ -345,12 +349,17 @@ read commands from PR comments.
    `<!-- sdlc:feedback:r<N>:<thread-id> -->` marker before posting. Persist
    reply and resolution receipts. If enabled, resolve a fixed Copilot thread
    or a duplicate of a fixed and resolved Copilot finding. If the resolution
-   reports another head, reopen the thread. Leave `decline`
+   reports another head, save the thread and root comment IDs before
+   reopening the thread. Leave `decline`
    and `out_of_scope` open. Record fingerprints and return to idle `pr_open`.
    A new review on H2 cannot trigger a round.
 
 The controller checks disposition during reconciliation. Closure or merge
 cancels active work. An outside push stops the round and discards its findings.
+If a ready change or thread rollback is pending, first verify the original
+open PR and round. Confirm or restore draft status on the changed head, or
+check whether the original thread still needs reopening. Retry failed
+rollbacks on later runs without publishing again or posting more replies.
 If the author, feature marker, branch or base no longer identify the original
 controller-owned PR, the controller refuses `/sdlc address` and blocks an
 active round. A writer can use `/sdlc retry` after the PR is restored.
@@ -1104,7 +1113,10 @@ flowchart TD
     RecoveryActive -->|"Permitted pause or cancel request outside pr_open"| RecoveryInvalidate
     RecoveryActive -->|"Issue closed or intake label removed"| RecoveryInvalidate
     RecoveryActive -->|"PR merged or closed during feedback"| RecoveryInvalidate
-    RecoveryActive -->|"Outside push during feedback"| RecoveryInvalidate
+    RecoveryActive -->|"Outside push with no pending transition"| RecoveryInvalidate
+    RecoveryActive -->|"Outside push during ready change or thread resolution"| RecoveryRollback["Confirm draft or reopen the original thread as needed"]
+    RecoveryRollback -->|"Retry after interruption"| RecoveryRollback
+    RecoveryRollback -->|"Rollback complete"| RecoveryInvalidate
     RecoveryActive -->|"Feedback policy removed or PR no longer controller-owned"| RecoveryInvalidate
     RecoveryInvalidate -->|"Merged PR"| RecoveryMerged["merged: close child tasks"]
     RecoveryInvalidate -->|"Outside push: discard findings"| RecoveryPR["pr_open: leave review to humans"]
@@ -1490,7 +1502,8 @@ without it load unchanged, and older strict readers reject it.
 
 Optional `prFeedback` records the round number, automatic or issue-comment
 authorization, start time, and status (`waiting`, `triaging`, `repairing`,
-`replying`, or `done`). It retains the latest round's data and at most 300
+`replying`, or `done`). The optional `pendingReady` and `pendingReopen`
+fields preserve interrupted transitions. It retains the latest round's data and at most 300
 fingerprints across rounds. Version 1 rejects `prFeedback`. Existing records
 without it load unchanged. Migration does not grant a round or reconstruct
 scan advisories. Older strict readers do not understand the new field,
@@ -1535,6 +1548,8 @@ Deploy only after older controller and worker runs are idle, following
 | `job.findingsHash` | Bind the read-only triage result to the exact collected findings |
 | `prFeedback.headSha` and `prFeedback.repairedSha` | Keep the original review commit separate from the new gated commit |
 | `prFeedback.pendingPush` | Exact job and commit allowed to recover an interrupted draft branch update |
+| `prFeedback.pendingReady` | Original PR node ID and gated repair commit for an unconfirmed ready change |
+| `prFeedback.pendingReopen` | Thread and root comment IDs for a resolution that reported a different head |
 | `job.probeSha` | Separate immutable baseline used by a registered preflight scan |
 | `baselineCoverage` | Agent-context coverage of the probed baseline, bound to that `baseSha` and to the trusted `controlSha`; never gate evidence |
 | `job.runId` | Accepted GitHub run for the registered job |

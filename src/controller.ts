@@ -64,8 +64,9 @@ export interface Platform {
   copilotThreads(state: Lifecycle, pull: FeaturePull): AsyncIterable<CopilotThread>;
   setDraft(pull: FeaturePull, draft: boolean): Promise<void>;
   // skipped: the thread or its root comment was deleted or replaced after collection.
-  respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean):
+  respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean, beforeReopen: () => Promise<void>):
     Promise<{ replied: boolean; resolved: boolean; skipped?: boolean }>;
+  retryReopen(pull: FeaturePull, thread: FeedbackThread): Promise<void>;
   closeTasks(state: Lifecycle): Promise<void>;
   retireTasks(numbers: number[]): Promise<void>;
 }
@@ -327,6 +328,12 @@ export class Controller {
     if (round && !terminalPhases.includes(state.phase)) {
       if (!this.policy.prFeedback || !pull) return this.blockFeedback(record, 'PR feedback is no longer enabled. The round cannot continue.');
       if (!pull.owned) return this.blockFeedback(record, ownershipLost);
+      if (round.pendingReady || round.pendingReopen) this.assertReplyable(state, pull);
+      if (round.pendingReopen) {
+        await this.platform.retryReopen(pull, round.pendingReopen);
+        round.pendingReopen = undefined;
+        return this.discardFeedback(record, pull);
+      }
       // Only an exact controller commit persisted before the ref write can resume across a lost acknowledgement.
       const pending = round.pendingPush;
       if (pull.headSha !== state.headSha && !(pending && pending.jobId === state.job?.id && pending.sha === pull.headSha)) {
@@ -492,6 +499,16 @@ export class Controller {
   private async discardFeedback(record: RecordState, pull: FeaturePull): Promise<void> {
     const state = record.state;
     const round = state.prFeedback!;
+    // A failed or unacknowledged ready mutation may have exposed the outside commit.
+    if (round.pendingReady && !pull.draft) {
+      await this.platform.setDraft(pull, true);
+      const current = await this.platform.feedbackPull(state);
+      if (await this.stopIfClosed(record, current.disposition)) return;
+      if (!current.owned) return this.blockFeedback(record, ownershipLost);
+      if (current.id !== pull.id || !current.draft) throw new Error('The PR draft rollback was not confirmed');
+      pull = current;
+    }
+    round.pendingReady = undefined;
     round.findings = [];
     round.findingsHash = undefined;
     round.verdicts = [];
@@ -538,17 +555,42 @@ export class Controller {
     return true;
   }
 
-  private async replyToFeedback(record: RecordState, pull: FeaturePull): Promise<void> {
-    const state = record.state;
+  private assertReplyable(state: Lifecycle, pull: FeaturePull): void {
     const round = state.prFeedback!;
     assertApproved(state);
     const repaired = round.verdicts.some(item => item.verdict === 'fix');
-    if (!round.triageJobId || round.planHash !== state.plan!.hash || round.findingsHash !== digest(round.findings) ||
+    if (round.status !== 'replying' || !round.triageJobId || round.planHash !== state.plan!.hash ||
+        round.findingsHash !== digest(round.findings) ||
         (repaired ? !round.repairJobId || round.repairedSha !== state.headSha || round.headSha === state.headSha ||
-          nextPublicationPhase(state) !== 'publishing' : round.headSha !== state.headSha)) {
+          nextPublicationPhase(state) !== 'publishing' : round.headSha !== state.headSha || round.pendingReady || round.pendingReopen)) {
       throw new Error('Cannot reply without a current, completed PR feedback round');
     }
-    if (repaired && pull.draft) await this.platform.setDraft(pull, false);
+    const { pendingReady, pendingReopen } = round;
+    if (pendingReady && (pendingReady.pullId !== pull.id || pendingReady.sha !== state.headSha)) {
+      throw new Error('The pending ready transition does not match the repaired PR');
+    }
+    if (pendingReopen && !round.findings.some(item => item.source === 'copilot_review' &&
+        item.threads.some(thread => thread.id === pendingReopen.id && thread.commentId === pendingReopen.commentId))) {
+      throw new Error('The pending thread does not belong to this feedback round');
+    }
+  }
+
+  private async replyToFeedback(record: RecordState, pull: FeaturePull): Promise<void> {
+    const state = record.state;
+    const round = state.prFeedback!;
+    this.assertReplyable(state, pull);
+    const repaired = round.verdicts.some(item => item.verdict === 'fix');
+    if (repaired && pull.draft) {
+      if (!round.pendingReady) {
+        round.pendingReady = { pullId: pull.id, sha: state.headSha };
+        await this.platform.save(record);
+      }
+      await this.platform.setDraft(pull, false);
+    }
+    if (round.pendingReady) {
+      round.pendingReady = undefined;
+      await this.platform.save(record);
+    }
     if (!repaired) await this.platform.comment(state.issueNumber, `feedback:r${round.round}`, feedbackSummary(round));
     // Resolve duplicates only after their primary thread has actually been resolved.
     const ordered = [...round.verdicts].sort((a, b) => Number(a.verdict === 'duplicate') - Number(b.verdict === 'duplicate'));
@@ -563,7 +605,10 @@ export class Controller {
       for (const thread of finding.threads) {
         const replied = round.repliedThreadIds.includes(thread.id);
         if (round.resolvedThreadIds.includes(thread.id) || round.skippedThreadIds?.includes(thread.id) || replied && !resolve) continue;
-        const result = await this.platform.respondToThread(state, thread, feedbackReply(round, verdict), resolve);
+        const result = await this.platform.respondToThread(state, thread, feedbackReply(round, verdict), resolve, async () => {
+          round.pendingReopen = thread;
+          await this.platform.save(record);
+        });
         if (result.skipped) (round.skippedThreadIds ??= []).push(thread.id);
         else {
           if (!replied && result.replied) round.repliedThreadIds.push(thread.id);

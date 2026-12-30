@@ -193,6 +193,9 @@ Only `fix` findings go to `coding`. The controller makes the same PR a draft
 before any repair push. It runs all six gates again and publishes the advisory
 review and `SDLC / Complete` on the new head before marking the PR ready.
 It then replies to the collected Copilot threads and can resolve fixed ones.
+If a push changes the head during either the ready change or thread
+resolution, the controller retries any failed rollback before discarding
+the round.
 The PR body remains a snapshot at creation. A human must still review and merge.
 
 A later review or push never starts another round. In `pr_open`, use the exact

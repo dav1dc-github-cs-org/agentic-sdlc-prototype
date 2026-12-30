@@ -872,6 +872,7 @@ test('draft and ready transitions confirm the resulting head and skip completed 
   let head = newSha;
   // Simulates an outside push that lands after the ready check but before the mutation.
   let pushDuringMutation = false;
+  let refuseRollback = false;
   const github = new GitHub('owner/repo', feedbackPolicy, 'sdlc[bot]', api((_method, path, body) => {
     if (path.endsWith('/pulls/126')) return pull;
     assert.equal(path, '/graphql');
@@ -883,7 +884,7 @@ test('draft and ready transitions confirm the resulting head and skip completed 
     }
     actions.push(action);
     if (pushDuringMutation) head = baseSha;
-    pull.draft = action === 'convertPullRequestToDraft';
+    pull.draft = action === 'convertPullRequestToDraft' && !refuseRollback;
     return { data: { [action]: { pullRequest: { isDraft: pull.draft, headRefOid: head } } } };
   }));
   for (const draft of [true, true, false, false]) await github.setDraft(await github.feedbackPull(state), draft);
@@ -902,6 +903,10 @@ test('draft and ready transitions confirm the resulting head and skip completed 
   await assert.rejects(github.setDraft(gated, false), /not confirmed/);
   assert.deepEqual(actions, ['check', 'markPullRequestReadyForReview', 'convertPullRequestToDraft']);
   assert.equal(pull.draft, true);
+  head = newSha;
+  refuseRollback = true;
+  await assert.rejects(github.setDraft(gated, false), /draft rollback was not confirmed/);
+  assert.equal(pull.draft, false);
 });
 
 test('replies use the original bot comment ID after the fix, and only the controller marker deduplicates a retry', async () => {
@@ -915,6 +920,8 @@ test('replies use the original bot comment ID after the fix, and only the contro
   let resolved = false;
   let resolutions = 0;
   let unresolutions = 0;
+  let refuseReopen = false;
+  let resolvedBy: { login: string } | null = null;
   let missing: 'error' | 'null' | 'forbidden' | undefined;
   // Simulates an outside push that lands after the reply check but before the resolution.
   let resolutionHead: string | undefined;
@@ -928,8 +935,11 @@ test('replies use the original bot comment ID after the fix, and only the contro
     assert.equal(path, '/graphql');
     if (String(body.query).includes('unresolveReviewThread')) {
       unresolutions += 1;
-      resolved = false;
-      return { data: { unresolveReviewThread: { thread: { isResolved: false } } } };
+      resolved = refuseReopen;
+      return { data: { unresolveReviewThread: { thread: { isResolved: resolved } } } };
+    }
+    if (String(body.query).includes('resolvedBy')) {
+      return { data: { node: { isResolved: resolved, resolvedBy, pullRequest: { id: 'PR_126' }, comments: { nodes: [root] } } } };
     }
     if (String(body.query).includes('resolveReviewThread')) {
       assert.deepEqual(body.variables, { id: thread.id });
@@ -955,11 +965,25 @@ test('replies use the original bot comment ID after the fix, and only the contro
   resolutionHead = baseSha;
   await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), /head changed before thread resolution/);
   assert.deepEqual([resolutions, unresolutions, resolved], [1, 1, false]);
+  refuseReopen = true;
+  let recorded = false;
+  await assert.rejects(github.respondToThread(state, thread, 'Fixed', true, async () => { recorded = true; }),
+    /reopening was not confirmed/);
+  assert.ok(recorded);
+  refuseReopen = false;
+  const pull = { id: 'PR_126', headSha: baseSha, disposition: 'open' as const, draft: false, reviewPending: false, owned: true };
+  resolvedBy = { login: 'maintainer' };
+  await github.retryReopen(pull, thread);
+  assert.ok(resolved);
+  resolvedBy = null;
+  await github.retryReopen(pull, thread);
+  await github.retryReopen(pull, thread);
+  assert.deepEqual([unresolutions, resolved], [3, false]);
   resolutionHead = undefined;
   assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), { replied: true, resolved: true });
   assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), { replied: true, resolved: true });
   assert.equal(replies.length, 3);
-  assert.equal(resolutions, 2);
+  assert.equal(resolutions, 3);
   const skipped = { replied: false, resolved: false, skipped: true };
   root.author.__typename = 'User';
   assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), skipped);
