@@ -309,9 +309,11 @@ read commands from PR comments.
 1. **Wait on the published head (H1).** The controller polls selected sources.
    Copilot needs both a bot review of H1 and a completed
    `copilot-pull-request-reviewer` check on H1. The controller requests a
-   review if none exists or is pending. Pipeline CodeQL uses the accepted
-   scan's advisory receipt for H1, even when the list is empty. At the
-   deadline, only complete sources contribute. Status names missing sources.
+   review if none exists or is pending. While a Copilot review request is
+   pending, an earlier review of H1 does not complete the source. Pipeline
+   CodeQL uses the accepted scan's advisory receipt for H1, even when the list
+   is empty. At the deadline, only complete sources contribute. A source that
+   cannot be read at the deadline is incomplete. Status names missing sources.
 2. **Collect without inference.** Paginate GraphQL `reviewThreads`. Keep only
    unresolved, current threads whose first comment is by a `Bot` named
    `copilot-pull-request-reviewer` and whose original review commit is H1.
@@ -333,17 +335,25 @@ read commands from PR comments.
    After a change, select the first missing current-head gate until all six
    pass. Publish the verdict summary in the new advisory review. Confirm
    `SDLC / Complete` on the new head (H2) before marking the PR ready.
+   Recheck the head immediately before that mutation. If the mutation reports
+   another head, return the PR to draft.
 5. **Reply once.** Recheck the PR, original bot comment and review commit.
    A repair can make a thread outdated; this does not change its identity.
+   A changed PR or head stops replies. Skip and record a thread that was
+   deleted or whose first comment changed, then continue with the others.
    Skip resolved threads. Look for a controller-authored
    `<!-- sdlc:feedback:r<N>:<thread-id> -->` marker before posting. Persist
    reply and resolution receipts. If enabled, resolve a fixed Copilot thread
-   or a duplicate of a fixed and resolved Copilot finding. Leave `decline`
+   or a duplicate of a fixed and resolved Copilot finding. If the resolution
+   reports another head, reopen the thread. Leave `decline`
    and `out_of_scope` open. Record fingerprints and return to idle `pr_open`.
    A new review on H2 cannot trigger a round.
 
 The controller checks disposition during reconciliation. Closure or merge
 cancels active work. An outside push stops the round and discards its findings.
+If the author, feature marker, branch or base no longer identify the original
+controller-owned PR, the controller refuses `/sdlc address` and blocks an
+active round. A writer can use `/sdlc retry` after the PR is restored.
 An invalid result, changed request, or changed trusted paths block work without
 thread replies. Strict branch checks still govern an out-of-date base; the
 controller does not rebase, approve, or merge.
@@ -1095,11 +1105,13 @@ flowchart TD
     RecoveryActive -->|"Issue closed or intake label removed"| RecoveryInvalidate
     RecoveryActive -->|"PR merged or closed during feedback"| RecoveryInvalidate
     RecoveryActive -->|"Outside push during feedback"| RecoveryInvalidate
+    RecoveryActive -->|"Feedback policy removed or PR no longer controller-owned"| RecoveryInvalidate
     RecoveryInvalidate -->|"Merged PR"| RecoveryMerged["merged: close child tasks"]
     RecoveryInvalidate -->|"Outside push: discard findings"| RecoveryPR["pr_open: leave review to humans"]
     RecoveryInvalidate -->|"Pause"| RecoveryPaused
     RecoveryInvalidate -->|"Cancel"| RecoveryCancelled
     RecoveryInvalidate -->|"Replan needed"| RecoveryBlocked
+    RecoveryInvalidate -->|"Keep the feedback round"| RecoveryBlocked
     RecoveryInvalidate -.->|"Unsettled job only"| RecoveryAccounting
     RecoveryRevise -.->|"Unsettled job only"| RecoveryAccounting
     RecoveryFailure -.->|"Unsettled job only"| RecoveryAccounting
@@ -1145,7 +1157,7 @@ flowchart TD
     RecoveryCode --> RecoveryActive
     RecoveryActive -->|"Legacy blocked report or total job limit"| RecoveryBlocked
     RecoveryActive -->|"Issue, base branch, or protected paths changed"| RecoveryInvalidate
-    RecoveryBlocked -->|"Eligible legacy or infrastructure retry"| RecoveryRetry
+    RecoveryBlocked -->|"Eligible legacy or infrastructure retry, or feedback retry after the cause is fixed"| RecoveryRetry
     RecoveryBlocked -->|"Writer retries eligible exhausted feedback gate repair"| RecoveryCode
     RecoveryBlocked -->|"Before PR: scoped amendment command with an approved plan"| RecoveryAmend
     RecoveryBlocked -->|"Before PR: authorized revision command"| RecoveryRevise
@@ -1408,7 +1420,7 @@ flowchart LR
 | Baseline coverage | Line and branch percentages of a measured baseline, bound to its base and trusted revision; agent context, not gate evidence |
 | Evidence | Accepted stage summary and run reference for one commit, with optional scan advisories |
 | Feature PR | Original controller-owned PR, reused for gated repairs and human review |
-| PR feedback | Latest round, authorization, source head, findings, verdicts, job IDs, push and reply receipts, and prior fingerprints |
+| PR feedback | Latest round, authorization, source head, findings, verdicts, job IDs, push, reply and skipped-thread receipts, and prior fingerprints |
 
 State is stored as `issues/<number>.json` on the protected `sdlc-state` branch.
 A lifecycle for a registered foreign target is stored as

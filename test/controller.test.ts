@@ -39,13 +39,17 @@ class FakePlatform implements Platform {
   disposition: 'open' | 'closed' | 'merged' = 'open';
   head?: string;
   draft = false;
+  owned = true;
+  reviewPending = false;
   review: 'complete' | 'waiting' | 'pending' | 'unavailable' = 'complete';
+  reviewFailure?: unknown;
   reviewRequests = 0;
   polls = 0;
   threads: CopilotThread[] = [];
   feedbackEvents: string[] = [];
   responses = new Map<string, string>();
   resolutions = new Set<string>();
+  deletedThreads = new Set<string>();
   losePush = false;
   loseReply = false;
   // GitHub.comment() also reads the issue comments, so each call here is at least one comment read.
@@ -144,10 +148,11 @@ class FakePlatform implements Platform {
   async pullRequest() { this.calls.pullRequest += 1; return this.disposition; }
   async feedbackPull(state: Lifecycle) {
     return { disposition: await this.pullRequest(), headSha: this.head ?? state.headSha,
-      id: 'PR_126', draft: this.draft, reviewPending: false };
+      id: 'PR_126', draft: this.draft, reviewPending: this.reviewPending, owned: this.owned };
   }
   async copilotReview(_state: Lifecycle, request: boolean) {
     this.polls += 1;
+    if (this.reviewFailure) throw this.reviewFailure;
     if (this.review === 'complete') return this.review;
     if (!request || this.review === 'waiting') return 'waiting' as const;
     this.reviewRequests += 1;
@@ -162,6 +167,7 @@ class FakePlatform implements Platform {
   }
   async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean) {
     assert.ok(!this.draft);
+    if (this.deletedThreads.has(thread.id)) return { replied: false, resolved: false, skipped: true };
     const key = `${state.prFeedback!.round}:${thread.id}`;
     if (!this.responses.has(key)) {
       this.feedbackEvents.push(`reply:${thread.id}`);
@@ -2958,7 +2964,7 @@ test('the controller waits for Copilot, requests once and handles unavailable, e
     assert.equal(platform.stored!.state.job, undefined);
     assert.doesNotMatch(platform.outputs.get('status')!, /address r2/);
     if (review === 'unavailable') {
-      assert.match(platform.outputs.get('status')!, /422.+Request a review/);
+      assert.match(platform.outputs.get('status')!, /refused.+Request a review/);
       platform.review = 'complete';
     } else advance(60);
     await controller.tick(123);
@@ -3316,6 +3322,122 @@ test('an empty repair and exhausted job or gate budgets cannot complete feedback
       assert.equal(platform.stored!.state.job!.feedback, 'Needs another repair');
     }
   }
+});
+
+test('a PR that loses controller ownership refuses address while idle and blocks an active round until a writer retries', async () => {
+  const { platform, controller, triage } = await beforePublication({ autoRound: false });
+  await controller.tick(123);
+  platform.owned = false;
+  await controller.tick(123);
+  assert.match(platform.outputs.get('status')!, /original controller-owned feature PR/);
+  assert.doesNotMatch(platform.outputs.get('status')!, /address r1/);
+  platform.reply('/sdlc address r1');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:2')!, /original controller-owned feature PR/);
+  assert.equal(platform.stored!.state.prFeedback, undefined);
+  assert.equal(platform.polls, 0);
+  platform.owned = true;
+  platform.threads = [thread(1)];
+  platform.reply('/sdlc address r1');
+  await controller.tick(123);
+  const job = platform.stored!.state.job!;
+  const run = { id: 99, status: 'in_progress', conclusion: null, url: 'run' };
+  platform.runs.set(job.id, run);
+  platform.owned = false;
+  await controller.tick(123);
+  const blocked = platform.stored!.state;
+  assert.deepEqual([blocked.phase, blocked.resumePhase, blocked.job], ['blocked', 'triaging', undefined]);
+  assert.equal(blocked.prFeedback!.findings.length, 1);
+  assert.deepEqual(platform.cancelled, [run.id]);
+  assert.match(platform.outputs.get('status')!, /controller-owned[\s\S]+\/sdlc retry/);
+  platform.runs.set(job.id, { ...run, status: 'completed', conclusion: 'cancelled' });
+  await controller.tick(123);
+  const version = platform.version;
+  await controller.tick(123);
+  assert.equal(platform.version, version);
+  platform.owned = true;
+  platform.reply('/sdlc retry', 'maintainer');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.job!.purpose, 'pr_feedback');
+  triage([verdict('F1', 'decline')]);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+  assert.deepEqual(platform.feedbackEvents, ['reply:T1']);
+});
+
+test('a pending Copilot review request keeps an earlier review of the same head from completing the round', async () => {
+  for (const settles of [true, false]) {
+    const { platform, controller, advance } = await beforePublication({ sources: ['copilot_review'] });
+    platform.reviewPending = true;
+    platform.threads = [thread(1)];
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.prFeedback!.status, 'waiting');
+    assert.equal(platform.reviewRequests, 0);
+    if (settles) platform.reviewPending = false;
+    else advance(60);
+    await controller.tick(123);
+    const round = platform.stored!.state.prFeedback!;
+    assert.equal(round.findings.length, settles ? 1 : 0);
+    assert.deepEqual(round.missingSources, settles ? [] : ['copilot_review']);
+    assert.equal(round.status, settles ? 'triaging' : 'done');
+  }
+});
+
+test('a Copilot polling failure waits for the deadline, then leaves only that source incomplete', async () => {
+  const { platform, controller, advance } = await beforePublication({}, [advisory]);
+  platform.reviewFailure = Object.assign(new Error('Service unavailable'), { status: 503 });
+  await assert.rejects(controller.tick(123), /Service unavailable/);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'waiting');
+  advance(60);
+  platform.reviewFailure = new TypeError('Unexpected defect');
+  await assert.rejects(controller.tick(123), /Unexpected defect/);
+  platform.reviewFailure = Object.assign(new Error('Service unavailable'), { status: 503 });
+  await controller.tick(123);
+  const round = platform.stored!.state.prFeedback!;
+  assert.deepEqual(round.missingSources, ['copilot_review']);
+  assert.deepEqual(round.findings.map(item => item.source), ['pipeline_codeql']);
+  assert.equal(platform.stored!.state.phase, 'triaging');
+});
+
+test('a deleted or changed Copilot thread is skipped so the other replies finish the round', async () => {
+  const { platform, controller, triage } = await beforePublication();
+  platform.threads = [thread(1), thread(2)];
+  await controller.tick(123);
+  platform.deletedThreads.add('T1');
+  triage([verdict('F1', 'decline'), verdict('F2', 'decline')]);
+  await controller.tick(123);
+  const round = platform.stored!.state.prFeedback!;
+  assert.equal(round.status, 'done');
+  assert.deepEqual([round.skippedThreadIds, round.repliedThreadIds], [['T1'], ['T2']]);
+  assert.deepEqual(platform.feedbackEvents, ['reply:T2']);
+  assert.match(platform.outputs.get('status')!, /1 Copilot thread\(s\) that were deleted or changed/);
+});
+
+test('a feedback gate repair exhausted by the attempt limit is still a writer-retryable coding step', async () => {
+  const { platform, controller, triage } = await beforePublication();
+  controller.policy.maxRepairs = 3;
+  platform.threads = [thread(1)];
+  await controller.tick(123);
+  triage([verdict('F1', 'fix')]);
+  await controller.tick(123);
+  for (const content of ['Triage repair', 'First gate repair', 'Second gate repair']) {
+    assert.equal(platform.stored!.state.job!.stage, 'code');
+    platform.finish({ changes: [{ path: 'apps/feature.ts', content }] });
+    await controller.tick(123);
+    platform.finish({ outcome: 'changes_requested', summary: 'Repair the candidate', blocker: {
+      category: 'candidate_defect', scope: 'repository', paths: ['apps/feature.ts'], constraint: 'Scan failed',
+      diagnostics: [{ tool: 'codeql', message: 'Line 12' }], remedies: ['Correct the feature'] } }, 'failure');
+    await controller.tick(123);
+  }
+  const blocked = platform.stored!.state;
+  assert.equal(blocked.recoveries!.at(-1)!.status, 'exhausted');
+  assert.ok(blocked.repairs < controller.policy.maxRepairs);
+  assert.deepEqual([blocked.phase, blocked.resumePhase], ['blocked', 'coding']);
+  assert.match(platform.outputs.get('status')!, /\/sdlc retry/);
+  platform.reply('/sdlc retry', 'maintainer');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.job!.stage, 'code');
+  assert.equal(platform.published, 1);
 });
 
 test('processed command events do not accumulate beyond the surviving comments', async () => {

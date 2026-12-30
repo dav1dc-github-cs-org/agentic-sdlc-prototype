@@ -612,11 +612,14 @@ commit. PR comments are not commands. No other `/sdlc` command works in
 The controller waits for the selected sources on the published commit.
 Copilot needs a bot review and a completed `copilot-pull-request-reviewer`
 check there. The controller requests a review if none exists or is pending.
+While a Copilot review request is pending, an earlier review of the same
+commit does not complete the source.
 Pipeline CodeQL uses the advisory list from that commit's passing scan,
 not GitHub code scanning alerts or AI Scan. Errors, unclassified findings
 and security severity 7 or higher still block publication.
 
-At the deadline the controller uses only completed sources. The issue status
+At the deadline the controller uses only completed sources. A source that
+cannot be read at the deadline is incomplete. The issue status
 names incomplete sources, omitted entries, and findings already addressed
 in earlier rounds. A round accepts up to 30 entries within 24,000 serialized
 characters, including separate thread references. It ignores human, resolved,
@@ -632,7 +635,9 @@ same `maxJobs` limit (40 here). The initial feedback repair does not use
 
 The controller makes the original PR a draft before pushing fixes. The
 new head needs all six gates, a new advisory review with the round summary,
-and `SDLC / Complete` before the controller marks the PR ready. The PR body
+and `SDLC / Complete` before the controller marks the PR ready. It checks the
+head again immediately before the ready change. If a push lands during that
+change, the PR returns to draft. The PR body
 still describes the commit and costs at creation. Read the new review for
 CodeQL verdicts, which have no thread. Check the issue for current costs.
 
@@ -641,24 +646,29 @@ thread. A `fix` reply names the job and gated commit. A `decline` explains
 the evidence. An `out_of_scope` reply suggests a separate issue. A `duplicate`
 refers to its primary finding. Only fixed Copilot threads and duplicates of
 fixed and resolved Copilot findings qualify for automatic resolution.
+If a push lands during a resolution, the controller reopens the thread.
+A thread deleted or changed after collection gets no reply. The status
+counts it, and the other replies continue.
 No verdict dismisses an alert or suppresses a scanner result.
 
 ### Feedback Troubleshooting
 
 | Observation | Action |
 | --- | --- |
-| Waiting for Copilot | Check the review commit and check run. HTTP `409` means a request is pending. For `422`, request a Copilot review on the PR manually before the deadline. |
+| Waiting for Copilot | Check the review commit and check run. HTTP `409` means a request is pending. A requested review that has not finished keeps the source incomplete. For a `403`, `404` or `422` refusal, request a Copilot review on the PR manually before the deadline. |
 | `pipeline_codeql` incomplete | Inspect the registered scan's `advisories` output. A missing receipt is not a confirmed empty list. Do not substitute an unrelated scan. |
 | No next command | Check `pr_open`, the active round, `maxRounds`, and the PR head. A new review does not restart the controller. |
+| Not the original controller-owned PR | The PR author, feature marker at the start of the body, branch or base changed. The controller refuses `/sdlc address` and blocks an active round. Restore the PR, then a writer can use `/sdlc retry`. |
 | Outside push | The controller discards the findings and stops. Continue through human review. Do not copy the old check to the new commit. |
-| Blocked while the PR is a draft | Inspect the gate and remaining budgets. If a gate exhausts eligible repairs, a writer can use `/sdlc retry` to resume `coding` with the same scope. The new head has no completion check. Do not mark the PR ready to bypass the gates. |
+| Copilot threads with no reply | The status counts threads deleted or changed after collection. The controller does not reply to them. |
+| Blocked while the PR is a draft | Inspect the gate and remaining budgets. If the attempt or repair limit exhausts a gate repair, a writer can use `/sdlc retry` to resume `coding` with the same scope. The new head has no completion check. Do not mark the PR ready to bypass the gates. |
 | Changed scope, trusted paths, or required baseline repair | Handle the prerequisite separately. Feedback cannot amend the published plan or change the baseline. Retry cannot override these checks. |
 | Interrupted publication or reply | Let the next reconciliation resume from the saved round and check the original PR, commit and reply markers. Do not rerun a worker or edit state. |
 
 ### Feedback Pilot
 
 1. Confirm the App can request a Copilot review on a disposable PR it created.
-   Record any `422` response and try the human request path.
+   Record any `403`, `404` or `422` response and try the human request path.
 2. If using a `copilot_code_review` ruleset, check whether it runs for an
    App-authored PR. Measure the delay until the review and check both finish.
    Compare that delay and the polling interval with the 60-minute default.

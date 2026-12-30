@@ -93,6 +93,11 @@ function nextCursor(page: Page<unknown>, previous: string | null): string | null
   return cursor;
 }
 
+function notFound(error: unknown): boolean {
+  const errors = (error as { errors?: { type?: string }[] } | null)?.errors;
+  return Array.isArray(errors) && errors.length > 0 && errors.every(item => item.type === 'NOT_FOUND');
+}
+
 export class GitHub implements Platform {
   // Issues, Git data, pull requests, and checks live in the target; state, dispatch, and run evidence stay in the control plane.
   readonly api: Octokit;
@@ -606,7 +611,7 @@ export class GitHub implements Platform {
       if (!beforePush) throw new Error('Missing feedback publication intent');
       await beforePush(commit.sha);
       const pull = await this.feedbackPull(state);
-      if (pull.disposition !== 'open' || !pull.draft || pull.headSha !== job.inputSha) {
+      if (pull.disposition !== 'open' || !pull.owned || !pull.draft || pull.headSha !== job.inputSha) {
         throw new Error('The draft PR changed before the feedback push');
       }
     }
@@ -716,11 +721,9 @@ export class GitHub implements Platform {
   async feedbackPull(state: Lifecycle): Promise<FeaturePull> {
     const { data } = await this.api.pulls.get({ ...this.scope, pull_number: state.prNumber! });
     const disposition = data.merged ? 'merged' : data.state === 'closed' ? 'closed' : 'open';
-    if (disposition === 'open' && (data.user?.login !== this.botLogin || !data.body?.startsWith(featureMarker(state)) ||
-        data.head.ref !== state.branch || data.base.ref !== state.baseBranch || typeof data.draft !== 'boolean')) {
-      throw new Error('Feedback requires the original controller-owned feature PR');
-    }
-    return { disposition, id: data.node_id, headSha: data.head.sha, draft: data.draft === true,
+    const owned = data.user?.login === this.botLogin && data.body?.startsWith(featureMarker(state)) === true &&
+      data.head.ref === state.branch && data.base.ref === state.baseBranch && typeof data.draft === 'boolean';
+    return { disposition, id: data.node_id, headSha: data.head.sha, draft: data.draft === true, owned,
       reviewPending: data.requested_reviewers?.some(copilotBot) ?? false };
   }
 
@@ -738,8 +741,12 @@ export class GitHub implements Platform {
       await this.api.request('POST /repos/{owner}/{repo}/pulls/{pull_number}/copilot-code-review', pull);
     } catch (error) {
       if (!(error instanceof Error) || !('status' in error)) throw error;
-      if (error.status === 422) return 'unavailable';
-      if (error.status !== 409) throw error;
+      if (error.status === 409) return 'pending';
+      const headers = (error as { response?: { headers?: Record<string, string> } }).response?.headers;
+      const limited = headers?.['retry-after'] !== undefined || headers?.['x-ratelimit-remaining'] === '0';
+      // The endpoint documents user tokens. A permanent refusal for this App falls back to a human request.
+      if (error.status === 422 || error.status === 404 || error.status === 403 && !limited) return 'unavailable';
+      throw error;
     }
     return 'pending';
   }
@@ -767,38 +774,63 @@ export class GitHub implements Platform {
     } while (after);
   }
 
-  async setDraft(pull: FeaturePull, draft: boolean): Promise<void> {
-    if (pull.draft === draft) return;
+  private async draftMutation(id: string, draft: boolean) {
     const action = draft ? 'convertPullRequestToDraft' : 'markPullRequestReadyForReview';
     const result = await this.api.graphql<Record<string, { pullRequest: { isDraft: boolean; headRefOid: string } }>>(
       `mutation($id: ID!) {
         ${action}(input: {pullRequestId: $id}) { pullRequest { isDraft headRefOid } }
-      }`, { id: pull.id });
-    const updated = result[action]?.pullRequest;
-    if (updated?.isDraft !== draft || updated.headRefOid !== pull.headSha) throw new Error('The PR draft transition was not confirmed');
+      }`, { id });
+    return result[action]?.pullRequest;
   }
 
-  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean) {
+  async setDraft(pull: FeaturePull, draft: boolean): Promise<void> {
+    if (pull.draft === draft) return;
+    if (!draft) {
+      // GitHub cannot bind the ready mutation to a commit, so check the gated head immediately before it.
+      const { node } = await this.api.graphql<{ node: { state: string; headRefOid: string } }>(
+        'query($id: ID!) { node(id: $id) { ... on PullRequest { state headRefOid } } }', { id: pull.id });
+      if (node.state !== 'OPEN' || node.headRefOid !== pull.headSha) throw new Error('The PR head changed before the ready transition');
+    }
+    const updated = await this.draftMutation(pull.id, draft);
+    if (updated?.isDraft === draft && updated.headRefOid === pull.headSha) return;
+    // A push between the check and the mutation must not leave an ungated head ready for review.
+    if (!draft && updated?.isDraft === false) await this.draftMutation(pull.id, true);
+    throw new Error('The PR draft transition was not confirmed');
+  }
+
+  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean):
+  Promise<{ replied: boolean; resolved: boolean; skipped?: boolean }> {
     const round = state.prFeedback!;
     const marker = `<!-- sdlc:feedback:r${round.round}:${thread.id} -->`;
+    const skipped = { replied: false, resolved: false, skipped: true };
     let replied = round.repliedThreadIds.includes(thread.id);
     let after: string | null = null;
     do {
-      const { node } = await this.api.graphql<{ node: {
+      type ThreadNode = {
         repository: { nameWithOwner: string }; pullRequest: { state: string; number: number; headRefOid: string };
         isResolved: boolean; comments: Page<ReviewComment>;
-      } }>(`query($id: ID!, $after: String) {
-        node(id: $id) { ... on PullRequestReviewThread {
-          repository { nameWithOwner } pullRequest { state number headRefOid } isResolved
-          comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ${commentFields} } }
-        } }
-      }`, { id: thread.id, after });
+      };
+      let node: ThreadNode | null;
+      try {
+        ({ node } = await this.api.graphql<{ node: ThreadNode | null }>(`query($id: ID!, $after: String) {
+          node(id: $id) { ... on PullRequestReviewThread {
+            repository { nameWithOwner } pullRequest { state number headRefOid } isResolved
+            comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ${commentFields} } }
+          } }
+        }`, { id: thread.id, after }));
+      } catch (error) {
+        // A deleted thread no longer resolves. Other failures are retried by the next reconciliation.
+        if (notFound(error)) return skipped;
+        throw error;
+      }
+      if (!node) return skipped;
       const first = node.comments.nodes[0];
       if (!sameRepository(node.repository.nameWithOwner, `${this.scope.owner}/${this.scope.repo}`) ||
-          node.pullRequest.number !== state.prNumber || node.pullRequest.state !== 'OPEN' || node.pullRequest.headRefOid !== state.headSha ||
-          !after && (!copilotRoot(first, round.headSha) || Number(first.fullDatabaseId) !== thread.commentId)) {
+          node.pullRequest.number !== state.prNumber || node.pullRequest.state !== 'OPEN' || node.pullRequest.headRefOid !== state.headSha) {
         throw new Error('The PR or Copilot review thread binding changed');
       }
+      // A deleted or replaced root comment cannot take the bound reply. The other threads can still finish.
+      if (!after && (!copilotRoot(first, round.headSha) || Number(first.fullDatabaseId) !== thread.commentId)) return skipped;
       replied ||= node.comments.nodes.some(item => item.author?.__typename === 'Bot' &&
         `${item.author.login}[bot]` === this.botLogin && item.body.startsWith(marker));
       if (node.isResolved && (replied || !node.comments.pageInfo.hasNextPage)) return { replied, resolved: true };
@@ -809,9 +841,20 @@ export class GitHub implements Platform {
         comment_id: thread.commentId, body: `${marker}\n${body}` });
     }
     if (resolve) {
-      const result = await this.api.graphql<{ resolveReviewThread: { thread: { isResolved: boolean } } }>(
-        `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }`, { id: thread.id });
-      if (!result.resolveReviewThread.thread.isResolved) throw new Error('Thread resolution was not confirmed');
+      const result = await this.api.graphql<{ resolveReviewThread: { thread: { isResolved: boolean;
+        pullRequest: { state: string; headRefOid: string } } } }>(
+        'mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved pullRequest { state headRefOid } } } }',
+        { id: thread.id });
+      const { isResolved, pullRequest } = result.resolveReviewThread.thread;
+      if (pullRequest.state !== 'OPEN' || pullRequest.headRefOid !== state.headSha) {
+        // A push before the resolution leaves the fix unverified on the new head, so the thread stays open.
+        if (isResolved) {
+          await this.api.graphql('mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }',
+            { id: thread.id });
+        }
+        throw new Error('The PR head changed before thread resolution');
+      }
+      if (!isResolved) throw new Error('Thread resolution was not confirmed');
     }
     return { replied: true, resolved: resolve };
   }

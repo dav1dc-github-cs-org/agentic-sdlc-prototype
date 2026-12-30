@@ -386,7 +386,7 @@ level if no other target needs it. State already recorded under
 | `Pin <sha> is not on the default branch` | Pick a commit on this repository's default branch, or pass `--receipt-ref default`. |
 | `The <name> App (<id>) is not installed on <owner>` | [Install the App](#2-install-the-apps) on the target's account. |
 | `installation <id> lacks <permission>` | Update the App's permissions, then accept the new permissions on the target's account. |
-| Copilot review request refused (`422`) | Request the review manually on the target PR before the time limit. Check the [feedback status](operations.md#feedback-troubleshooting) on the target issue. |
+| Copilot review request refused (`403`, `404` or `422`) | Request the review manually on the target PR before the time limit. Check the [feedback status](operations.md#feedback-troubleshooting) on the target issue. |
 | `Cannot list App installations with this token` | Confirm both installations by hand, or pass `--skip-apps`. |
 | `Could not commit the caller` | Run `gh auth refresh -s workflow`, then run the script again. |
 | `differs from the template pinned to <sha>` | Merge the caller pull request unchanged, or run the setup script again to open a fresh one. |

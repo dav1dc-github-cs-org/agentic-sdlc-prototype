@@ -10,7 +10,11 @@ export interface FeaturePull {
   draft: boolean;
   id: string;
   reviewPending: boolean;
+  // False when the author, feature marker, branch or base no longer identify the original controller-owned PR.
+  owned: boolean;
 }
+
+export const notOwned = 'PR feedback requires the original controller-owned feature PR';
 
 export interface CopilotThread {
   thread: FeedbackThread;
@@ -19,18 +23,21 @@ export interface CopilotThread {
   text: string;
 }
 
-export function feedbackRefusal(state: Lifecycle, policy: Policy, headSha = state.headSha): string | undefined {
+type PullCheck = Pick<FeaturePull, 'headSha' | 'owned'>;
+
+export function feedbackRefusal(state: Lifecycle, policy: Policy, pull?: PullCheck): string | undefined {
   if (!policy.prFeedback) return 'PR feedback is disabled by policy';
   if (state.prFeedback && state.prFeedback.status !== 'done') return 'A PR feedback round is already active';
   if (state.phase !== 'pr_open' || !state.prNumber || state.job) return 'PR feedback requires an open feature PR';
-  if (headSha !== state.headSha) return 'The PR head changed outside the registered job. Continue through PR review.';
+  if (pull && !pull.owned) return notOwned;
+  if (pull && pull.headSha !== state.headSha) return 'The PR head changed outside the registered job. Continue through PR review.';
   if ((state.prFeedback?.round ?? 0) >= policy.prFeedback.maxRounds) return 'The PR feedback round limit has been reached';
   return undefined;
 }
 
 export function beginFeedback(state: Lifecycle, policy: Policy, round: number, trigger: PrFeedback['trigger'], at: string,
-  headSha = state.headSha): void {
-  const refusal = feedbackRefusal(state, policy, headSha);
+  pull?: PullCheck): void {
+  const refusal = feedbackRefusal(state, policy, pull);
   if (refusal) throw new Error(refusal);
   const next = (state.prFeedback?.round ?? 0) + 1;
   if (round !== next) throw new Error(`Expected the next PR feedback round: /sdlc address r${next}`);
@@ -161,11 +168,14 @@ export function acceptTriage(state: Lifecycle, verdicts: Verdict[]): void {
 export function feedbackStatus(round: PrFeedback): string {
   const parts = [`PR feedback r${round.round}: **${round.status}** on \`${round.headSha}\`.`];
   if (round.status === 'waiting' && round.reviewRequest === 'unavailable') {
-    parts.push('GitHub refused the Copilot review request (422). Request a review on the PR before the time limit.');
+    parts.push('GitHub refused the Copilot review request. Request a review on the PR before the time limit.');
   }
   if (round.missingSources.length) parts.push(`Time limit reached. Incomplete: ${round.missingSources.join(', ')}.`);
   if (round.status === 'done' && round.findingsHash && !round.findings.length) parts.push('No new findings. No feedback jobs started.');
   if (round.repairedSha) parts.push(`Published repair: \`${round.repairedSha}\`.`);
+  if (round.skippedThreadIds?.length) {
+    parts.push(`No reply to ${round.skippedThreadIds.length} Copilot thread(s) that were deleted or changed after collection.`);
+  }
   if (round.omitted) parts.push(`Not processed because of invalid data or limits: ${round.omitted}.`);
   for (const prior of round.alreadyAddressed) parts.push(`${prior.count} already addressed in r${prior.round}.`);
   return parts.join(' ');

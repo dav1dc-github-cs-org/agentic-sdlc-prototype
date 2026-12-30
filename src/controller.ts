@@ -2,7 +2,7 @@ import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domai
 import { reportSchema, type Change, type Cost, type FeedbackThread, type Intake, type Policy, type Recovery, type Report } from './contracts.ts';
 import { validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
-import { acceptTriage, beginFeedback, collectFindings, feedbackRefusal, feedbackReply, feedbackStatus, feedbackSummary,
+import { acceptTriage, beginFeedback, collectFindings, feedbackRefusal, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
   validateTriage, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { activateVendorRepair, beginAmendment, decideAmendment, describeAmendment, describeRetention, enterPreflight, previousPlanVersion,
   recordRevision, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, validateMaintenance, validateRequirementCoverage } from './recovery.ts';
@@ -63,7 +63,9 @@ export interface Platform {
   copilotReview(state: Lifecycle, request: boolean): Promise<'complete' | 'waiting' | 'pending' | 'unavailable'>;
   copilotThreads(state: Lifecycle, pull: FeaturePull): AsyncIterable<CopilotThread>;
   setDraft(pull: FeaturePull, draft: boolean): Promise<void>;
-  respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean): Promise<{ replied: boolean; resolved: boolean }>;
+  // skipped: the thread or its root comment was deleted or replaced after collection.
+  respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean):
+    Promise<{ replied: boolean; resolved: boolean; skipped?: boolean }>;
   closeTasks(state: Lifecycle): Promise<void>;
   retireTasks(numbers: number[]): Promise<void>;
 }
@@ -76,6 +78,8 @@ const stages: Partial<Record<Phase, Stage>> = {
   maintaining: 'maintain', triaging: 'review',
 };
 const terminalPhases: Phase[] = ['cancelled', 'merged'];
+const ownershipLost = `${notOwned}. Its author, feature marker, branch or base changed. ` +
+  'Restore it, then a writer can use /sdlc retry to continue the round.';
 
 // No command, label or PR event can change the phase of these lifecycles again; only pending costs can still settle.
 function finished(state: Lifecycle): boolean {
@@ -210,7 +214,7 @@ export class Controller {
         }
         if (command.kind === 'address') {
           beginFeedback(state, this.policy, command.round, { actor: comment.actor, commentId: comment.id, at: comment.createdAt },
-            this.clock().toISOString(), pull?.headSha);
+            this.clock().toISOString(), pull);
         } else if (command.kind === 'propose-maintenance') {
           if (!maintainer) throw new Error('Only maintainers can publish a baseline repair proposal');
           if (state.phase !== 'blocked') throw new Error('Maintenance publication requires a waiting lifecycle');
@@ -317,18 +321,12 @@ export class Controller {
 
     const round = state.prFeedback;
     if (state.phase === 'pr_open' && (!round || round.status === 'done')) {
-      await this.status(state, pull?.headSha);
+      await this.status(state, pull);
       return;
     }
     if (round && !terminalPhases.includes(state.phase)) {
-      if (!this.policy.prFeedback || !pull) {
-        if (state.phase !== 'blocked') {
-          state.error = 'PR feedback is no longer enabled. The round cannot continue.';
-          await this.interrupt(record, 'blocked');
-        }
-        await this.status(state);
-        return;
-      }
+      if (!this.policy.prFeedback || !pull) return this.blockFeedback(record, 'PR feedback is no longer enabled. The round cannot continue.');
+      if (!pull.owned) return this.blockFeedback(record, ownershipLost);
       // Only an exact controller commit persisted before the ref write can resume across a lost acknowledgement.
       const pending = round.pendingPush;
       if (pull.headSha !== state.headSha && !(pending && pending.jobId === state.job?.id && pending.sha === pull.headSha)) {
@@ -475,8 +473,20 @@ export class Controller {
   private async currentFeedbackPull(record: RecordState): Promise<FeaturePull | undefined> {
     const pull = await this.platform.feedbackPull(record.state);
     if (await this.stopIfClosed(record, pull.disposition)) return;
+    if (!pull.owned) return this.blockFeedback(record, ownershipLost);
     if (pull.headSha === record.state.headSha) return pull;
     await this.discardFeedback(record, pull);
+  }
+
+  // Keeps the round for a writer's /sdlc retry once the cause is resolved; repeated ticks write nothing new.
+  private async blockFeedback(record: RecordState, reason: string): Promise<undefined> {
+    const state = record.state;
+    if (state.phase !== 'blocked') {
+      state.error = reason;
+      await this.interrupt(record, 'blocked');
+    }
+    await this.status(state);
+    return undefined;
   }
 
   private async discardFeedback(record: RecordState, pull: FeaturePull): Promise<void> {
@@ -490,7 +500,7 @@ export class Controller {
     state.feedback = '';
     state.error = 'PR feedback stopped. The PR head changed outside the registered job. Findings were discarded.';
     await this.interrupt(record, 'pr_open');
-    await this.status(state, pull.headSha);
+    await this.status(state, pull);
   }
 
   private async settleFeedback(record: RecordState, pull: FeaturePull): Promise<boolean> {
@@ -501,8 +511,15 @@ export class Controller {
     const missing: typeof round.missingSources = [];
     let threads: AsyncIterable<CopilotThread> | undefined;
     if (policy.sources.includes('copilot_review')) {
-      const review = await this.platform.copilotReview(state, !timeout && !pull.reviewPending && !round.reviewRequest);
-      if (review === 'complete') threads = this.platform.copilotThreads(state, pull);
+      let review: Awaited<ReturnType<Platform['copilotReview']>> | undefined;
+      try {
+        review = await this.platform.copilotReview(state, !timeout && !pull.reviewPending && !round.reviewRequest);
+      } catch (error) {
+        // After the time limit an unreadable source is incomplete. It must not hold back the other source.
+        if (!timeout || !(error instanceof Error && ('status' in error || transientPlatformError(error)))) throw error;
+      }
+      // An earlier review on this head is not the result of a review that is still requested.
+      if (review === 'complete' && !pull.reviewPending) threads = this.platform.copilotThreads(state, pull);
       else {
         missing.push('copilot_review');
         if (review === 'pending' || review === 'unavailable') {
@@ -545,10 +562,13 @@ export class Controller {
       const resolve = this.policy.prFeedback!.resolveFixedBotThreads && fixed;
       for (const thread of finding.threads) {
         const replied = round.repliedThreadIds.includes(thread.id);
-        if (round.resolvedThreadIds.includes(thread.id) || replied && !resolve) continue;
+        if (round.resolvedThreadIds.includes(thread.id) || round.skippedThreadIds?.includes(thread.id) || replied && !resolve) continue;
         const result = await this.platform.respondToThread(state, thread, feedbackReply(round, verdict), resolve);
-        if (!replied && result.replied) round.repliedThreadIds.push(thread.id);
-        if (result.resolved) round.resolvedThreadIds.push(thread.id);
+        if (result.skipped) (round.skippedThreadIds ??= []).push(thread.id);
+        else {
+          if (!replied && result.replied) round.repliedThreadIds.push(thread.id);
+          if (result.resolved) round.resolvedThreadIds.push(thread.id);
+        }
         await this.platform.save(record);
       }
     }
@@ -778,7 +798,8 @@ export class Controller {
     }
     if (report.blocker) {
       const recovery = routeRecovery(state, job, report, this.policy, baselineTests!, this.clock().toISOString());
-      if (exhaustedFeedbackRepair(state, recovery) && state.repairs >= this.policy.maxRepairs) state.resumePhase = 'coding';
+      // The attempt limit or the repair limit can exhaust it; either way a writer may authorize the next coding attempt.
+      if (exhaustedFeedbackRepair(state, recovery)) state.resumePhase = 'coding';
       if (state.prFeedback && state.phase === 'maintaining') {
         state.phase = 'blocked';
         state.maintenanceRecovery = undefined;
@@ -1067,7 +1088,7 @@ export class Controller {
         'Available primary-agent telemetry only; missing/legacy runs and separate detection inference are not covered.';
   }
 
-  private async status(state: Lifecycle, headSha?: string): Promise<void> {
+  private async status(state: Lifecycle, pull?: FeaturePull): Promise<void> {
     const permissionText = (plan: NonNullable<Lifecycle['plan']>) => plan.policy ?
       `\n\nProposed repair permissions and pinned dependencies (included in the plan hash):\n\n\`\`\`json\n${JSON.stringify(plan.policy, null, 2)}\n\`\`\`` : '';
     const amendment = state.amendment;
@@ -1110,12 +1131,12 @@ export class Controller {
       (state.error ? `${state.error}\n\n` : '') +
       (state.prNumber ? `Feature PR: #${state.prNumber}\n\n` : '') +
       (state.prFeedback ? `${feedbackStatus(state.prFeedback)}\n\n` : '') +
-      this.controls(state, headSha));
+      this.controls(state, pull));
   }
 
   // Lists only commands the current state can accept; maintainer-only commands are marked.
-  private controls(state: Lifecycle, headSha?: string): string {
-    const refusal = feedbackRefusal(state, this.policy, headSha);
+  private controls(state: Lifecycle, pull?: FeaturePull): string {
+    const refusal = feedbackRefusal(state, this.policy, pull);
     if (!refusal) {
       return `Controls: \`/sdlc address r${(state.prFeedback?.round ?? 0) + 1}\` on this issue (requester or maintainer).`;
     }

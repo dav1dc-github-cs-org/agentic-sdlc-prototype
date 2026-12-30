@@ -202,6 +202,7 @@ const prFeedbackSchema = z.object({
   triageJobId: jobIdSchema.optional(), repairJobId: jobIdSchema.optional(), repairedSha: shaSchema.optional(),
   pendingPush: z.object({ jobId: jobIdSchema, sha: shaSchema }).strict().optional(),
   repliedThreadIds: z.array(threadIdSchema).max(maxFindings), resolvedThreadIds: z.array(threadIdSchema).max(maxFindings),
+  skippedThreadIds: z.array(threadIdSchema).max(maxFindings).optional(),
   fingerprints: z.array(z.object({ fingerprint: hashSchema, round: roundSchema }).strict()).max(10 * maxFindings),
 }).strict();
 export type PrFeedback = z.infer<typeof prFeedbackSchema>;

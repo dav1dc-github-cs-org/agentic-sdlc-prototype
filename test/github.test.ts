@@ -751,6 +751,10 @@ test('the feedback push requires a persisted intent, an open draft and the exact
   await assert.rejects(fixture.github.applyChanges(state, job, changes), /Missing feedback publication intent/);
   await assert.rejects(fixture.github.applyChanges(state, job, changes, record), /draft PR changed/);
   pull.draft = true;
+  pull.body = 'Unrelated';
+  await assert.rejects(fixture.github.applyChanges(state, job, changes, record), /draft PR changed/);
+  assert.equal(fixture.refs.get(ref), newSha);
+  pull.body = featurePull(state).body;
   await assert.rejects(fixture.github.applyChanges(state, job, changes, async () => { throw new Error('Conflict'); }), /Conflict/);
   assert.equal(fixture.refs.get(ref), newSha);
   fixture.loseReference();
@@ -774,6 +778,7 @@ test('Copilot polling needs both a bot review and a completed check on this head
   let reviews = [{ ...review, commit_id: baseSha }, { ...review, user: { ...user, type: 'User' } }];
   let checks = [{ ...check, head_sha: baseSha }];
   let status = 409;
+  let headers: Record<string, string> = {};
   let requests = 0;
   const github = new GitHub('control/repo', feedbackPolicy, 'sdlc[bot]', api(() => assert.fail('Unexpected control API call')),
     'auto', { id: 11, repository: 'owner/repo', api: api((method, path, _body, query) => {
@@ -788,7 +793,7 @@ test('Copilot polling needs both a bot review and a completed check on this head
       }
       assert.equal(`${method} ${path}`, 'POST /repos/owner/repo/pulls/126/copilot-code-review');
       requests += 1;
-      return Response.json({ message: 'Review request' }, { status });
+      return Response.json({ message: 'Review request' }, { status, headers });
     }) });
   assert.equal(await github.copilotReview(state, false), 'waiting');
   assert.equal(requests, 0);
@@ -797,8 +802,17 @@ test('Copilot polling needs both a bot review and a completed check on this head
   assert.equal(await github.copilotReview(state, true), 'unavailable');
   status = 202;
   assert.equal(await github.copilotReview(state, true), 'pending');
+  // Permanent refusals fall back to a human request; a rate limit is retried on the next reconciliation.
+  for (const refusal of [403, 404]) {
+    status = refusal;
+    assert.equal(await github.copilotReview(state, true), 'unavailable');
+  }
   status = 403;
+  headers = { 'retry-after': '60' };
   await assert.rejects(github.copilotReview(state, true), { status: 403 });
+  status = 500;
+  headers = {};
+  await assert.rejects(github.copilotReview(state, true), { status: 500 });
   checks = [{ ...check, status: 'in_progress' }];
   assert.equal(await github.copilotReview(state, true), 'waiting');
   reviews = [{ ...review, state: 'PENDING' }];
@@ -809,7 +823,7 @@ test('Copilot polling needs both a bot review and a completed check on this head
   assert.equal(await github.copilotReview(state, true), 'waiting');
   checks = [check];
   assert.equal(await github.copilotReview(state, true), 'complete');
-  assert.equal(requests, 4);
+  assert.equal(requests, 7);
 });
 
 test('only current open Copilot roots across all thread pages reach the finding set', async () => {
@@ -842,8 +856,13 @@ test('only current open Copilot roots across all thread pages reach the finding 
   }]);
   head = baseSha;
   await assert.rejects(github.copilotThreads(state, live).next(), /PR changed/);
-  pull.body = 'Unrelated';
-  await assert.rejects(github.feedbackPull(state), /original controller-owned/);
+  assert.equal(live.owned, true);
+  for (const change of [() => { pull.body = 'Unrelated'; }, () => { pull.base = { ref: 'other' }; }]) {
+    const original = structuredClone(pull);
+    change();
+    assert.equal((await github.feedbackPull(state)).owned, false);
+    Object.assign(pull, original);
+  }
 });
 
 test('draft and ready transitions confirm the resulting head and skip completed mutations', async () => {
@@ -851,19 +870,38 @@ test('draft and ready transitions confirm the resulting head and skip completed 
   const pull = featurePull(state);
   const actions: string[] = [];
   let head = newSha;
+  // Simulates an outside push that lands after the ready check but before the mutation.
+  let pushDuringMutation = false;
   const github = new GitHub('owner/repo', feedbackPolicy, 'sdlc[bot]', api((_method, path, body) => {
     if (path.endsWith('/pulls/126')) return pull;
     assert.equal(path, '/graphql');
     assert.deepEqual(body.variables, { id: pull.node_id });
-    const action = /(?:convertPullRequestToDraft|markPullRequestReadyForReview)/.exec(String(body.query))![0]!;
+    const action = /(?:convertPullRequestToDraft|markPullRequestReadyForReview)/.exec(String(body.query))?.[0];
+    if (!action) {
+      actions.push('check');
+      return { data: { node: { state: 'OPEN', headRefOid: head } } };
+    }
     actions.push(action);
+    if (pushDuringMutation) head = baseSha;
     pull.draft = action === 'convertPullRequestToDraft';
     return { data: { [action]: { pullRequest: { isDraft: pull.draft, headRefOid: head } } } };
   }));
   for (const draft of [true, true, false, false]) await github.setDraft(await github.feedbackPull(state), draft);
-  assert.deepEqual(actions, ['convertPullRequestToDraft', 'markPullRequestReadyForReview']);
+  assert.deepEqual(actions, ['convertPullRequestToDraft', 'check', 'markPullRequestReadyForReview']);
   head = baseSha;
   await assert.rejects(github.setDraft(await github.feedbackPull(state), true), /not confirmed/);
+  head = newSha;
+  const gated = await github.feedbackPull(state);
+  head = baseSha;
+  actions.length = 0;
+  await assert.rejects(github.setDraft(gated, false), /head changed before the ready transition/);
+  assert.deepEqual(actions, ['check']);
+  head = newSha;
+  pushDuringMutation = true;
+  actions.length = 0;
+  await assert.rejects(github.setDraft(gated, false), /not confirmed/);
+  assert.deepEqual(actions, ['check', 'markPullRequestReadyForReview', 'convertPullRequestToDraft']);
+  assert.equal(pull.draft, true);
 });
 
 test('replies use the original bot comment ID after the fix, and only the controller marker deduplicates a retry', async () => {
@@ -876,6 +914,10 @@ test('replies use the original bot comment ID after the fix, and only the contro
     { author: { __typename: 'Bot', login: 'other' }, body: marker }];
   let resolved = false;
   let resolutions = 0;
+  let unresolutions = 0;
+  let missing: 'error' | 'null' | 'forbidden' | undefined;
+  // Simulates an outside push that lands after the reply check but before the resolution.
+  let resolutionHead: string | undefined;
   const github = new GitHub('owner/repo', feedbackPolicy, 'sdlc[bot]', api((method, path, body) => {
     assert.equal(method, 'POST');
     if (path === '/repos/owner/repo/pulls/126/comments/4567890123/replies') {
@@ -884,14 +926,25 @@ test('replies use the original bot comment ID after the fix, and only the contro
       return Response.json({ message: 'Lost acknowledgement' }, { status: 502 });
     }
     assert.equal(path, '/graphql');
+    if (String(body.query).includes('unresolveReviewThread')) {
+      unresolutions += 1;
+      resolved = false;
+      return { data: { unresolveReviewThread: { thread: { isResolved: false } } } };
+    }
     if (String(body.query).includes('resolveReviewThread')) {
       assert.deepEqual(body.variables, { id: thread.id });
       resolutions += 1;
       resolved = true;
-      return { data: { resolveReviewThread: { thread: { isResolved: true } } } };
+      return { data: { resolveReviewThread: { thread: { isResolved: true,
+        pullRequest: { ...pullRequest, headRefOid: resolutionHead ?? pullRequest.headRefOid } } } } };
     }
     const { id, after } = body.variables as { id: string; after: string | null };
     assert.equal(id, thread.id);
+    if (missing === 'null') return { data: { node: null } };
+    if (missing) {
+      const type = missing === 'error' ? 'NOT_FOUND' : 'FORBIDDEN';
+      return { data: { node: null }, errors: [{ type, path: ['node'], message: 'Could not resolve to a node' }] };
+    }
     return { data: { node: { repository: { nameWithOwner: 'owner/repo' }, pullRequest, isResolved: resolved, isOutdated: true,
       comments: { nodes: after ? replies : [root], pageInfo: { hasNextPage: !after, endCursor: after ? null : 'next' } } } } };
   }));
@@ -899,15 +952,31 @@ test('replies use the original bot comment ID after the fix, and only the contro
   assert.equal(resolutions, 0);
   assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', false), { replied: true, resolved: false });
   assert.equal(resolutions, 0);
+  resolutionHead = baseSha;
+  await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), /head changed before thread resolution/);
+  assert.deepEqual([resolutions, unresolutions, resolved], [1, 1, false]);
+  resolutionHead = undefined;
   assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), { replied: true, resolved: true });
   assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), { replied: true, resolved: true });
   assert.equal(replies.length, 3);
-  assert.equal(resolutions, 1);
+  assert.equal(resolutions, 2);
+  const skipped = { replied: false, resolved: false, skipped: true };
   root.author.__typename = 'User';
-  await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), /binding changed/);
+  assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), skipped);
   root.author = copilot;
+  root.fullDatabaseId = '1';
+  assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), skipped);
+  root.fullDatabaseId = rootComment.fullDatabaseId;
+  for (const mode of ['error', 'null'] as const) {
+    missing = mode;
+    assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), skipped);
+  }
+  missing = 'forbidden';
+  await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), /Could not resolve/);
+  missing = undefined;
   pullRequest.headRefOid = baseSha;
   await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), /binding changed/);
+  assert.equal(replies.length, 3);
 });
 
 test('publication keeps the original PR body and attaches the feedback summary and check only to the gated draft head', async () => {

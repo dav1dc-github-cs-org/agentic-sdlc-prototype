@@ -171,7 +171,7 @@ planning stops execution until the request is replanned.
 | `/sdlc address rN` | Requester or writer | Start the next enabled feedback round on the open feature PR |
 | `/sdlc pause` | Requester or writer | Invalidate active work and pause; rejected for a blocked or paused lifecycle |
 | `/sdlc resume` | Repository writer | Resume with a new job |
-| `/sdlc retry` | Repository writer | Retry an eligible block, including an exhausted PR feedback gate repair; cannot override a decision |
+| `/sdlc retry` | Repository writer | Retry an eligible block, including an exhausted PR feedback gate repair or a restored feature PR; cannot override a decision |
 | `/sdlc cancel` | Requester or writer | Stop the lifecycle permanently |
 
 Closing the issue or removing the intake label also cancels execution.
