@@ -1758,21 +1758,28 @@ must hold no credential. With gh-aw v0.88.7 and its firewall v0.28.14, the
 container receives the environment of the runner and the agent step except
 `COPILOT_GITHUB_TOKEN`, `GITHUB_MCP_SERVER_TOKEN`,
 `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `ACTIONS_ID_TOKEN_REQUEST_URL`,
-`GH_AW_MAX_AI_CREDITS`, and `MCP_GATEWAY_AGENT_ID`. The other variables are
+`GH_AW_MAX_AI_CREDITS`, and `MCP_GATEWAY_AGENT_ID`. Inference goes through the
+firewall's API proxy with a placeholder key, and GitHub tools go through the MCP
+gateway, so both tokens stay outside the container. The other variables are
 configuration values, such as paths, URLs, model names, limits, and the Git
-identity. Inference goes through the firewall's API proxy with a placeholder
-key, and GitHub tools go through the MCP gateway, so both tokens stay outside
-the container. A generated step writes the workflow token, which can read this
-repository and make Copilot requests, into the `origin` URL of `source/`. In
-target mode, a later step replaces that URL with the bundle path. In both
-modes, the generated `Clean credentials` step removes credentials from every
-`.git/config` under the workspace and `/tmp` before the agent starts, but gh-aw
-lets the job continue when that step fails. The firewall documents that it
-hides common credential files in the home directory and the Docker socket.
-This record comes from the compiled workflow and the pinned scripts, not from a
-live run. The firewall limits where data can go, not whether data leaves:
-GitHub and the registry accept writes with a credential that untrusted content
-supplies.
+identity, with one exception. gh-aw adds its telemetry settings to every job.
+Two of them, `OTEL_EXPORTER_OTLP_HEADERS` and `GH_AW_OTLP_ENDPOINTS`, contain
+the secret `GH_AW_DEFAULT_OTLP_HEADERS`, and they also reach the
+threat-detection container. Without that secret, both hold no credential. When
+an organization, a repository, or an environment sets it, code in the containers
+can read the telemetry headers, so [sdlc-agent](operations.md#sdlc-agent) tells
+operators not to set it. A test lists the variables that contain a secret and
+reach a firewall container, so a compiler change that adds one fails the suite.
+A generated step writes the workflow token, which can read this repository and
+make Copilot requests, into the `origin` URL of `source/`. In target mode, a
+later step replaces that URL with the bundle path. In both modes, the generated
+`Clean credentials` step removes credentials from every `.git/config` under the
+workspace and `/tmp` before the agent starts, but gh-aw lets the job continue
+when that step fails. The firewall documents that it hides common credential
+files in the home directory and the Docker socket. This record comes from the
+compiled workflow and the pinned scripts, not from a live run. The firewall
+limits where data can go, not whether data leaves: GitHub and the registry
+accept writes with a credential that untrusted content supplies.
 
 Anyone who can read this repository can read target content mirrored here,
 including issue text, plans, logs, bundles, and other artifacts. The controller

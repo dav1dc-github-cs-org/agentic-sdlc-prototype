@@ -371,6 +371,27 @@ test('the agent firewall admits one npm registry, as the prompt and docs state',
   }
 });
 
+test('each variable with a secret that reaches a firewall container is in the credential record', () => {
+  const compiled = read('sdlc-agent.lock.yml');
+  const reaching = new Set<string>();
+  let containers = 0;
+  for (const job of Object.values(compiled.jobs) as { env?: Record<string, string>; steps?: { run?: string; env?: Record<string, string> }[] }[]) {
+    for (const step of job.steps ?? []) {
+      if (!/\bawf\b[^\n]*--env-all/.test(step.run ?? '')) continue;
+      containers += 1;
+      const excluded = new Set([...step.run!.matchAll(/--exclude-env ([A-Z0-9_]+)/g)].map(match => match[1]!));
+      for (const [name, value] of Object.entries({ ...compiled.env, ...job.env, ...step.env })) {
+        if (/secrets\.|github\.token/.test(String(value)) && !excluded.has(name)) reaching.add(name);
+      }
+    }
+  }
+  // The agent and the threat detector. A compiler change that passes another secret into them must be reviewed.
+  assert.equal(containers, 2);
+  assert.deepEqual([...reaching].sort(), ['GH_AW_OTLP_ENDPOINTS', 'OTEL_EXPORTER_OTLP_HEADERS']);
+  const record = readFileSync('docs/architecture.md', 'utf8');
+  for (const name of reaching) assert.ok(record.includes(`\`${name}\``), `docs/architecture.md must name ${name}`);
+});
+
 test('cost accounting stays bound to the compiler and policy it measures', () => {
   const compiled = readFileSync('.github/workflows/sdlc-agent.lock.yml', 'utf8');
   // A renamed gh-aw step would silently report every run as never pre-empted.

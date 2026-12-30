@@ -274,6 +274,14 @@ Requests set to read, following the
 [Copilot engine authentication guide](https://github.github.io/gh-aw/engines/copilot/).
 Read-only repository access uses the workflow token in either mode.
 
+Do not set a secret named `GH_AW_DEFAULT_OTLP_HEADERS` for the organization,
+the repository, or this environment. gh-aw reads that secret for its default
+telemetry and passes it in `OTEL_EXPORTER_OTLP_HEADERS` and
+`GH_AW_OTLP_ENDPOINTS` into the agent and threat-detection containers, so code
+in the sandbox can read it. If you must export telemetry, use a key that can
+only write telemetry and that you can rotate. See
+[Trust Boundaries and Scope](architecture.md#trust-boundaries-and-scope).
+
 The generated workflow uses sandbox containers on GitHub-hosted runners. Before
 the sandbox starts, a step installs the source's locked dependencies with
 `npm ci --ignore-scripts`, outside the agent firewall, so the agent can run the
