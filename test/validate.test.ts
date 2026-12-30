@@ -649,13 +649,22 @@ test('the hint check compares where a hint hides code, not only the hidden text'
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('a moved block keeps its hint only with enough visible code, the same hidden lines, and only moved lines', () => {
+test('a moved block keeps its hint only with enough visible code, not comments, the same hidden lines, only moved lines, ' +
+  'and its own baseline lines', () => {
   const anchor = 'export function anchor(value: number): number {\n  const doubled = value * 2;\n  const tripled = value * 3;\n' +
     '  return doubled + tripled;\n}\n';
   const block = (name: string) => `/* c8 ignore next */\nreturn false;\nconst ${name} = 1;\n`;
   // `const abcdefghijklmn = 1;` has 20 letters and digits, the minimum; one letter fewer is not enough.
   assert.deepEqual(relocatedLines(`${anchor}${block('abcdefghijklmn')}`, `${block('abcdefghijklmn')}${anchor}`), []);
   assert.deepEqual(relocatedLines(`${anchor}${block('abcdefghijklm')}`, `${block('abcdefghijklm')}${anchor}`), [1, 2]);
+  // Comments are not code: a trailing comment, a comment line, and the lines of a block comment add no letters or digits.
+  const commented = (text: string) => `/* c8 ignore next */\nreturn false;\n${text}`;
+  for (const [text, expected] of [['const abcdefghijklmn = 1; // a note\n', []],
+    ['const abcdefghijklm = 1; // a longer note that has many more letters\n', [1, 2]],
+    ['// The platform never reports this state during normal operation.\n', [1, 2]],
+    ['/* A disabled value:\nconst disabledContextValue = 1234567890; */\n', [1, 2]], ['/*/ const disabledContextValue = 1234567890; */\n', [1, 2]]] as const) {
+    assert.deepEqual(relocatedLines(`${anchor}${commented(text)}`, `${commented(text)}${anchor}`), expected, text);
+  }
   // The visible line after the moved hint was hidden in the baseline, so it is not part of the moved block.
   const context = 'const visibleContextValue = 1234567890;\n';
   assert.deepEqual(relocatedLines(`${anchor}/* c8 ignore start */\nreturn false;\n${context}/* c8 ignore stop */\n`,
@@ -666,6 +675,17 @@ test('a moved block keeps its hint only with enough visible code, the same hidde
   assert.deepEqual(relocatedLines(`${anchor}${context}${hint}`, `${context}${hint}${anchor}${context}`), [2, 3]);
   assert.deepEqual(relocatedLines(`${context}${anchor}${hint}${context}`, `${hint}${context}${anchor}`), [1, 2]);
   assert.deepEqual(relocatedLines(`${anchor}${context}${hint}`, `${context}${hint}${anchor}const changedValue = 0;\n${hint}`), [2, 3]);
+  // Each removed baseline line supports one added line. A copy of a moved block fails, and the earlier copy keeps the
+  // move, even when the baseline also loses other hidden lines with the same text.
+  const anchors = Array.from({ length: 12 }, (_, index) => `export const anchorValue${index} = ${index};\n`).join('');
+  const hinted = (name: string, line: string) => `export function ${name}(value: number): boolean {\n${line}\n${hint}}\n`;
+  assert.deepEqual(relocatedLines(`${hinted('other', 'if (value) return true;')}${hinted('moved', context.trim())}${anchors}`,
+    `${anchors}${hinted('first', context.trim())}${hinted('second', context.trim())}`), [20, 21]);
+  // The first added block can move from either removed block, and the second only from the first one. The first block
+  // gives up its match, so both moves pass.
+  const [alpha, omega] = ['const alphaContextValue = 1;\n', 'const omegaContextValue = 2;\n'];
+  assert.deepEqual(relocatedLines(`${alpha}${hint}${omega}separatorOne();\n${alpha}${hint}const baselineTrailingValue = 3;\n${anchors}`,
+    `${anchors}${alpha}${hint}const candidateTrailingValue = 4;\nseparatorTwo();\nconst candidateLeadingValue = 5;\n${hint}${omega}`), []);
   // Many equal hidden lines on both sides of a longer anchor exceed the moved-block search limit.
   const equal = `/* c8 ignore start */\n${'return;\n'.repeat(990)}/* c8 ignore stop */\n`;
   const long = Array.from({ length: 1000 }, (_, index) => `export const anchor${index} = ${index};\n`).join('');

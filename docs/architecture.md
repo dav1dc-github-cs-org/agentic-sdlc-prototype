@@ -759,18 +759,27 @@ aligns the baseline and candidate lines with Myers' line diff of the trimmed
 text, which `git diff` also uses. A hidden candidate line passes when it aligns
 with a hidden baseline line. A line that does not align passes only in a moved
 block: added lines that equal removed baseline lines, that hide the same lines,
-and that have at least 20 letters and digits on their visible lines, the
-minimum of `git diff --color-moved`. A moved block has only removed and added
-lines, so it cannot use a line that stays in place.
+and that have at least 20 letters and digits of code on their visible lines,
+the minimum of `git diff --color-moved`. Comments do not count: the validator
+removes `//` and `/* */` comments before it counts. It does not parse strings,
+so a comment marker in a string only removes more text. A moved block has only
+removed and added lines, so it cannot use a line that stays in place. Each
+removed baseline line can support one added line. When two lines need the same
+baseline line, an earlier line can take another match. If no other match
+exists, the later line fails.
 
 Thus a hint can stay in place while other lines change, and it can move with its
 whole function. A new hint, a hint that moves to hide other text, new code in an
-existing ignored range, and a hint that moves with its line into other code are
-a `candidate_defect`. These cases also fail: a moved `ignore start` range that
-has no visible lines, a move that also changes the code next to the hint, and a
-file that needs more than 2,000 added and removed lines to align or that has too
-many equal lines to search. The check compares places, not meaning, so a hint
-stays valid when the lines around it change in place. A reviewer must still
+existing ignored range, a hint that moves with its line into other code, and a
+copy of a moved block are a `candidate_defect`. A copy fails even when the
+change also deletes other hidden lines with the same text. These cases also
+fail: a moved `ignore start` range that has no visible lines, a moved hint whose
+only context is a comment, a move that also changes the code next to the hint,
+and a file that needs more than 2,000 added and removed lines to align or that
+has too many equal lines to search. The check compares places, not meaning, so
+a hint stays valid when the lines around it change in place. This includes new
+lines above a hint that end its function and start a new function around the
+hint. The hint aligns with its old place, so it passes. A reviewer must still
 check hints. To keep a move that fails, a maintainer merges it to the default
 branch in a reviewed PR, and then a `/sdlc amend <feedback>` integrates that
 baseline. Its `coverage.ignore` diagnostic names the file and lists every

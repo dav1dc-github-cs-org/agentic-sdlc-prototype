@@ -414,6 +414,23 @@ const sha256 = (content: Uint8Array) => createHash('sha256').update(content).dig
 
 const lineTexts = (content: string) => content.split(/(?<=\r?\n)/u).map(line => line.trim());
 
+// The text of each line without `//` and `/* */` comments, so a comment cannot count as the code around a moved hint.
+// Strings are not parsed: a comment marker in a string removes more text, which can only make the check stricter.
+function codeTexts(content: string): string[] {
+  let comment = false;
+  return content.split(/(?<=\r?\n)/u).map(line => {
+    let code = '';
+    for (let index = 0; index < line.length; index += 1) {
+      if (comment) {
+        if (line.startsWith('*/', index)) [comment, index] = [false, index + 1];
+      } else if (line.startsWith('/*', index)) [comment, index] = [true, index + 1];
+      else if (line.startsWith('//', index)) break;
+      else code += line[index];
+    }
+    return code;
+  });
+}
+
 // Myers' O(ND) diff, as git diff uses. It returns the baseline index that each candidate line aligns with, or -1. It
 // returns undefined when the changed lines need more than `limit` additions and removals, so the caller fails closed.
 export function alignLines(baseline: string[], candidate: string[], limit = 2000): Int32Array | undefined {
@@ -468,14 +485,16 @@ export function alignLines(baseline: string[], candidate: string[], limit = 2000
 }
 
 // A hidden candidate line keeps its place when it aligns with a hidden baseline line. Otherwise it can only move in a
-// block: added lines that equal removed baseline lines, hide the same lines, and keep at least 20 letters and digits on
-// their visible lines, the minimum of git diff --color-moved. Returns every other hidden line, or undefined when the
-// files differ too much to compare.
+// block: added lines that equal removed baseline lines, hide the same lines, and keep at least 20 letters and digits of
+// code, not comments, on their visible lines, the minimum of git diff --color-moved. Each removed baseline line can
+// support one added line, so a copy of a moved block fails. Returns every other hidden line, or undefined when the files
+// differ too much to compare.
 export function relocatedLines(baseline: string, candidate: string): number[] | undefined {
   const [before, after] = [lineTexts(baseline), lineTexts(candidate)];
   const [hiddenBefore, hiddenAfter] = [hiddenLines(baseline), hiddenLines(candidate)];
   const aligned = alignLines(before, after);
   if (!aligned) return undefined;
+  const code = codeTexts(candidate);
   const kept = new Uint8Array(before.length);
   for (const index of aligned) if (index >= 0) kept[index] = 1;
   const removed = new Map<string, number[]>();
@@ -497,14 +516,37 @@ export function relocatedLines(baseline: string, candidate: string): number[] | 
     while (pair(from + last + 1, to + last + 1)) last += 1;
     let context = 0;
     for (let index = to - first; index <= to + last; index += 1) {
-      if (!hiddenAfter.has(index + 1)) context += after[index]!.replace(/[^\p{L}\p{N}]/gu, '').length;
+      if (!hiddenAfter.has(index + 1)) context += code[index]!.replace(/[^\p{L}\p{N}]/gu, '').length;
     }
     return context >= 20;
   };
+  const known = new Map<number, boolean>();
+  const movable = (from: number, to: number) => {
+    const key = from * after.length + to;
+    if (!known.has(key)) known.set(key, moved(from, to));
+    return known.get(key)!;
+  };
+  // Augmenting paths match each added hidden line to its own removed baseline line: an earlier line can take another
+  // match so that a later line gets one. A line keeps its match, so when lines compete, the later lines fail.
+  const owner = new Map<number, number>();
+  const match = (to: number, tried: Set<number>): boolean => {
+    for (const from of removed.get(after[to]!) ?? []) {
+      work += 1;
+      if (work > 1_000_000) return false;
+      if (tried.has(from) || !movable(from, to)) continue;
+      tried.add(from);
+      const other = owner.get(from);
+      if (other === undefined || match(other, tried)) {
+        owner.set(from, to);
+        return true;
+      }
+    }
+    return false;
+  };
   const relocated = [...hiddenAfter.keys()].filter(line => {
-    const match = aligned[line - 1]!;
-    if (match >= 0) return !hiddenBefore.has(match + 1);
-    return !(removed.get(after[line - 1]!) ?? []).some(from => moved(from, line - 1));
+    const found = aligned[line - 1]!;
+    if (found >= 0) return !hiddenBefore.has(found + 1);
+    return !match(line - 1, new Set());
   });
   // Many equal lines can make the search quadratic in each direction; past the limit, the result is not trusted.
   return work > 1_000_000 ? undefined : relocated;

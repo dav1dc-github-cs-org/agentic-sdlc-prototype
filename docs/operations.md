@@ -1489,9 +1489,11 @@ every gate runs again.
   tests that run the code or remove code that cannot run. Leave the baseline's
   hints and the lines that they hide in place. A hint can move only in a block
   of moved lines that hides the same lines and has at least 20 letters and
-  digits on its visible lines, such as a whole function. A moved `ignore start`
-  range with no visible lines, a move that also changes the code next to the
-  hint, and a file that changed too much to align also fail. To keep such a
+  digits of code, not comments, on its visible lines, such as a whole function.
+  Each removed baseline line supports one moved line, so a copy of a moved
+  block fails. A moved `ignore start` range with no visible lines, a move that
+  also changes the code next to the hint, and a file that changed too much to
+  align also fail. To keep such a
   move, merge it to the default branch in a reviewed PR first, and then use
   `/sdlc amend <feedback>`.
   A `coverage.source` diagnostic names a measured file that the candidate
