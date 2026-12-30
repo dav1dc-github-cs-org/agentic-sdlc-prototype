@@ -293,8 +293,8 @@ another path is part of its result, so review it like other code; see
 is not a local development requirement. Do not run untrusted candidate tests
 on a persistent runner with organization credentials or access to production.
 The [test sandbox](architecture.md#test-sandbox) needs a GitHub-hosted Linux
-runner with systemd 254 or newer and passwordless `sudo`; `ubuntu-latest`
-provides both.
+runner with systemd 254 or newer and passwordless `sudo`, also to run `chmod`
+as the test user; `ubuntu-latest` provides both.
 
 ### sdlc-reader
 
@@ -549,9 +549,10 @@ source and existing baseline tests are protected.
 Also test pausing an in-flight job and a deliberately failing test on a disposable
 pilot. On the same pilot, a test that writes a file in its checkout must fail
 with `EROFS` or `EACCES`, and a test that connects to a public IP address must
-fail with `ENETUNREACH`. Do not treat local mocks as evidence that live
-credentials, billing, network policies, CodeQL licensing, or Copilot behavior
-work in your organization.
+fail with `ENETUNREACH`. A test that prints `::set-output name=blocker::x` must
+not change the outputs of the `tests` job. Do not treat local mocks as evidence
+that live credentials, billing, network policies, CodeQL licensing, or Copilot
+behavior work in your organization.
 
 ## Registered Targets
 
@@ -1544,18 +1545,25 @@ every gate runs again.
   that a signal stopped, as a failed test; the validator ignores those records.
   A baseline test that changes or deletes a measured file is a baseline
   failure. A test sandbox that fails its probe, an unexpected entry in the raw
-  coverage directory, and exit 255 from `systemd-run` also have no structured
-  cause. The validator and systemd each allow 2 minutes for the isolation probe
-  and 10 minutes for each test suite. If the probe reports a missing isolation
-  property, check that the job runs on `ubuntu-latest`. Do not weaken the unit.
+  coverage directory, and a unit that a signal, a core dump, an out-of-memory
+  kill, or a time limit stopped also have no structured cause. The validator
+  reads that unit result from `systemctl show`, because `systemd-run` returns 1
+  for some of these results, as for a failing test. The validator and systemd
+  each allow 2 minutes for the isolation probe and 10 minutes for each test
+  suite. If the probe reports a missing isolation property, check that the job
+  runs on `ubuntu-latest`. Do not weaken the unit.
   An unexpected raw coverage entry, such as a symbolic link, means that a test
-  wrote into `NODE_V8_COVERAGE`; review that test.
+  wrote into `NODE_V8_COVERAGE`; review that test. `Test sandbox output
+  collection failed` means that the test user could not make its output
+  directories readable; a test may have changed their permissions.
   The check reports `incomplete_work`, which
   reruns the same input once and then blocks. Repair the baseline or the
   environment through a reviewed change, then continue as in
   [Blocked Scan Repairs](#blocked-scan-repairs).
 6. The tests job runs candidate code in the test sandbox. That code cannot
   change the control tools or the job's files, or write its outputs directly.
+  The validator prints its output between `::stop-commands::` markers, so it
+  cannot send workflow commands such as `set-output` or `add-mask`.
   It writes the TAP report that the diagnostics come from and its own raw
   coverage data. The
   result job accepts a test blocker only when the tests job failed, and only

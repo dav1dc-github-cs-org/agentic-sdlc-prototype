@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -34,10 +34,12 @@ test('a sandboxed command runs as the test user with a read-only system, hidden 
   assert.deepEqual(args.slice(0, 2), ['-n', '/usr/bin/systemd-run']);
   assert.deepEqual(args.slice(end + 1), ['/opt/node', '--test', 'test/${HOME}.test.ts']);
   const options = args.slice(2, end);
-  for (const option of ['--pipe', '--wait', '--collect', '--expand-environment=no', '--unit=sdlc-tests-1', '--uid=sdlc-test',
+  for (const option of ['--pipe', '--wait', '--expand-environment=no', '--unit=sdlc-tests-1', '--uid=sdlc-test',
     '--gid=sdlc-test', '--working-directory=/home/runner/work/r/r/source', '--setenv=HOME=/tmp', '--setenv=PATH=/usr/bin']) {
     assert.ok(options.includes(option), option);
   }
+  // A failed unit must stay loaded until the validator reads its result.
+  assert.ok(!options.includes('--collect'));
   const properties = options.flatMap((option, index) => options[index - 1] === '--property' ? [option] : []);
   for (const property of ['ProtectSystem=strict', 'ProtectHome=tmpfs', 'BindReadOnlyPaths=/home/runner/work/r/r/source',
     'ReadWritePaths=/srv/sdlc-test/1-raw /srv/sdlc-test/1-tap', 'PrivateTmp=yes', 'PrivateNetwork=yes', 'PrivateDevices=yes',
@@ -82,15 +84,26 @@ test('the sandbox probe fails closed for each missing isolation property', () =>
 test('the probe entry point fails closed outside a sandbox and rejects an invalid specification', () => {
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-probe-'));
   try {
-    const own = { ...spec, readOnlyFiles: [directory], readOnlyDirectories: [directory], hidden: [join(directory, 'missing')],
-      writable: [directory] };
-    const result = spawnSync(process.execPath, [resolve('src/sandbox.ts'), 'probe', JSON.stringify(own)], { encoding: 'utf8' });
+    // Where a copy of Node can start, the probe runs from it, so that program is busy while the probe checks it. A write open
+    // then fails with ETXTBSY on Linux, which is not a denial. A Node build that loads a shared libnode cannot start from a
+    // copy, so there the probe checks the copy without running it.
+    const node = join(directory, 'node');
+    copyFileSync(process.execPath, node);
+    chmodSync(node, 0o755);
+    const program = spawnSync(node, ['-e', '0']).status === 0 ? node : process.execPath;
+    const loop = join(directory, 'loop');
+    symlinkSync(loop, loop);
+    // The fixture may itself run in the test sandbox as the test user, so the runner is the user of this process.
+    const own = { ...spec, runner: process.getuid?.() ?? -1, readOnlyFiles: [node, loop], readOnlyDirectories: [directory],
+      hidden: [join(directory, 'missing')], writable: [directory] };
+    const result = spawnSync(program, [resolve('src/sandbox.ts'), 'probe', JSON.stringify(own)], { encoding: 'utf8' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /^The test sandbox is weaker than required:\nruns as /);
+    assert.ok(result.stderr.includes(`\ncan write ${node}\n`), result.stderr);
     assert.ok(result.stderr.includes(`\ncan create files in ${directory}\n`));
     // A missing hidden path is denied, and an error that is not a denial proves nothing.
-    assert.ok(!result.stderr.includes('can see') && result.stderr.includes(`\ncannot check ${directory}: EISDIR\n`));
-    assert.deepEqual(readdirSync(directory), []);
+    assert.ok(!result.stderr.includes('can see') && result.stderr.includes(`\ncannot check ${loop}: ELOOP\n`), result.stderr);
+    assert.deepEqual(readdirSync(directory).sort(), ['loop', 'node']);
     const invalid = spawnSync(process.execPath, [resolve('src/sandbox.ts'), 'probe', '{"user":"sdlc-test"}'], { encoding: 'utf8' });
     assert.notEqual(invalid.status, 0);
     assert.match(invalid.stderr, /Invalid probe specification/);

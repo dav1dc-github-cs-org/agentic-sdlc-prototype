@@ -741,12 +741,14 @@ may change that file, so a failing immutable test asks for a source repair and
 never for baseline maintenance. A baseline failure, timeout, signal, or unparsed
 output has no structured cause. This includes a test timeout and a test file
 that a signal stopped, which Node reports as failed tests in a run that the
-test runner ends normally. It also includes exit 255 from `systemd-run`, which
-means that a signal stopped the test runner in the sandbox. The tests job runs
-candidate code in the test sandbox. That code cannot write the job's outputs,
-but it writes the TAP report that the diagnostics come from. The result job
-therefore accepts its blocker only when the tests job failed, not when it was
-cancelled or skipped. The blocker must
+test runner ends normally. In the sandbox, it also includes a test runner that
+a signal, a core dump, an out-of-memory kill, or a time limit stopped.
+`systemd-run` returns 1 for some of these results, as for a failing test, so the
+validator reads the result of the unit from systemd. The tests job runs
+candidate code in the test sandbox. That code cannot write the job's outputs or
+send workflow commands, but it writes the TAP report that the diagnostics come
+from. The result job therefore accepts its blocker only when the tests job
+failed, not when it was cancelled or skipped. The blocker must
 also be a repository-wide `candidate_defect` with only `tests` diagnostics and
 repairable paths. The result job labels the text as untrusted check data. Other
 output keeps the generic failed-job blocker. The `sdlc-coverage` artifact keeps
@@ -890,8 +892,10 @@ steps:
    It also fails when the unit has a network interface other than loopback, can
    run `sudo`, or can see the control checkout or the reports directory. It
    fails when the unit can write the checkout, the `node` program, its
-   directory, `/usr/local/bin`, `/opt`, or the sandbox root. A probe failure
-   has no structured cause, and no test runs.
+   directory, `/usr/local/bin`, `/opt`, or the sandbox root. The probe checks
+   each file with `access`, because a write `open` of a running program can
+   fail with `ETXTBSY` before the kernel checks the read-only mount. A probe
+   failure has no structured cause, and no test runs.
 4. Run `node --test` as the test user in a new unit with these settings:
    - `ProtectSystem=strict` makes every file system read-only.
    - `ProtectHome=tmpfs` hides `/home`, `/root`, and `/run/user`. A read-only
@@ -910,13 +914,29 @@ steps:
      `RuntimeMaxSec`: 2 minutes per probe and 10 minutes per suite.
      `KillMode=control-group` includes detached processes. Systemd allows
      10 seconds for shutdown before it forces the remaining processes to exit.
-5. After the unit ends, the trusted runner user copies the raw coverage. It
-   accepts only regular `coverage-<pid>-<time>-<sequence>.json` files and never
-   follows a symbolic link. Another entry fails closed, and so do more than
-   50,000 files, more than 256 MiB in one file, or more than 2 GiB in total. The
-   validator reads the TAP report with the same rules.
+   - The unit has no `--collect`, so a failed unit stays loaded. After a
+     non-zero exit, the validator reads `Result`, `ExecMainCode`, and
+     `ExecMainStatus` with `systemctl show`. Only an `exit-code` result from a
+     normal exit of the test runner can prove a candidate defect. Then
+     `systemctl reset-failed` unloads the unit.
+5. After the unit ends, the test user runs `chmod -R go+rX` on its two
+   directories, because V8 creates each coverage file with mode `0600`.
+   `chmod -R` does not follow a symbolic link that it finds. Then the trusted
+   runner user copies the raw coverage. It accepts only regular
+   `coverage-<pid>-<time>-<sequence>.json` files and never follows a symbolic
+   link. Another entry fails closed, and so do more than 50,000 files, more
+   than 256 MiB in one file, or more than 2 GiB in total. The validator reads
+   the TAP report with the same rules.
 6. The trusted user runs `c8 report` over the copy and the read-only checkout.
    c8 and TypeScript never load in a test process.
+
+The Actions runner reads workflow commands, such as `set-output` and
+`add-mask`, in the output of a step. The candidate controls the output of the
+compiler, the tests, and `c8 report`. Thus the validator prints that output to
+standard output only, between `::stop-commands::` and the end marker. Each
+output gets a new token that the validator makes after the child exits, so the
+child cannot know it. The runner shares one stop state between its standard
+output and standard error readers, so one stream is necessary.
 
 Issue #52 named four limits of the earlier gate. The sandbox closes limits 1,
 2, and 4. A test cannot change a measured file and restore it before the check.

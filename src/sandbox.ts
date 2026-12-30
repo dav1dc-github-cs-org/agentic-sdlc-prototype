@@ -2,8 +2,8 @@
 // this file inside the same unit configuration, so this module imports only Node built-ins.
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync,
-  unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync,
+  statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 export interface Sandbox { user: string; root: string; sudo: string }
 export interface SandboxPlan { unit: string; cwd: string; readOnly: string[]; writable: string[]; environment: Record<string, string> }
 
-const tools = { systemdRun: '/usr/bin/systemd-run', systemctl: '/usr/bin/systemctl', useradd: '/usr/sbin/useradd', install: '/usr/bin/install' };
+const tools = { systemdRun: '/usr/bin/systemd-run', systemctl: '/usr/bin/systemctl', useradd: '/usr/sbin/useradd', install: '/usr/bin/install',
+  chmod: '/usr/bin/chmod' };
 const systemPath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 // systemd splits path lists on spaces and reads ':', '-', and '+' as options, so a path keeps to a plain character set.
 // Each segment starts with a letter, a digit, or '_', so no segment is '.' or '..'. A '/' must separate the
@@ -33,13 +34,15 @@ export function sandboxFromEnvironment(environment: NodeJS.ProcessEnv = process.
     sudo: checkedPath(environment.SDLC_TEST_SUDO || '/usr/bin/sudo') };
 }
 
-const elevated = (sandbox: Sandbox, args: string[]) => spawnSync(sandbox.sudo, ['-n', ...args],
-  { encoding: 'utf8', env: { PATH: systemPath }, timeout: 120_000 });
+interface Elevation { accepted?: number[]; user?: string; step?: string }
 
-function elevate(sandbox: Sandbox, args: string[], accepted = [0]): void {
-  const result = elevated(sandbox, args);
+const elevated = (sandbox: Sandbox, args: string[], user?: string) => spawnSync(sandbox.sudo,
+  ['-n', ...user ? ['-u', user] : [], ...args], { cwd: '/', encoding: 'utf8', env: { PATH: systemPath }, timeout: 120_000 });
+
+function elevate(sandbox: Sandbox, args: string[], { accepted = [0], user, step = 'setup' }: Elevation = {}): void {
+  const result = elevated(sandbox, args, user);
   if (result.error || !accepted.includes(result.status ?? -1)) {
-    throw new Error(`Test sandbox setup failed: ${args[0]} exited with ${result.error?.message ?? result.signal ?? result.status}: ` +
+    throw new Error(`Test sandbox ${step} failed: ${args[0]} exited with ${result.error?.message ?? result.signal ?? result.status}: ` +
       `${(result.stderr ?? '').replace(/\s+/g, ' ').trim().slice(0, 500)}`);
   }
 }
@@ -52,7 +55,7 @@ export function prepareSandbox(sandbox: Sandbox): void {
   const key = JSON.stringify(sandbox);
   if (prepared.has(key)) return;
   elevate(sandbox, [tools.useradd, '--system', '--user-group', '--no-create-home', '--home-dir', '/nonexistent',
-    '--shell', '/usr/sbin/nologin', sandbox.user], [0, 9]);
+    '--shell', '/usr/sbin/nologin', sandbox.user], { accepted: [0, 9] });
   elevate(sandbox, [tools.install, '-d', '-m', '0755', '-o', 'root', '-g', 'root', sandbox.root]);
   elevate(sandbox, [tools.install, '-m', '0644', '-o', 'root', '-g', 'root', fileURLToPath(import.meta.url), probeFile(sandbox)]);
   prepared.add(key);
@@ -75,8 +78,9 @@ export function sandboxArguments(sandbox: Sandbox, plan: SandboxPlan, command: s
     'ProtectKernelModules=yes', 'ProtectKernelLogs=yes', 'ProtectControlGroups=yes', 'ProtectClock=yes', 'ProtectHostname=yes',
     'RestrictNamespaces=yes', 'RestrictRealtime=yes', 'LockPersonality=yes', 'UMask=0022', 'KillMode=control-group',
     `RuntimeMaxSec=${timeoutMs / 1_000}s`, 'TimeoutStopSec=10s'];
-  // The test file names come from the candidate, so systemd must not expand ${NAME} in them.
-  return ['-n', tools.systemdRun, '--quiet', '--pipe', '--wait', '--collect', '--service-type=exec', '--expand-environment=no',
+  // The test file names come from the candidate, so systemd must not expand ${NAME} in them. Without --collect, a failed
+  // unit stays loaded until the validator reads its result.
+  return ['-n', tools.systemdRun, '--quiet', '--pipe', '--wait', '--service-type=exec', '--expand-environment=no',
     `--unit=${plan.unit}`, `--uid=${sandbox.user}`, `--gid=${sandbox.user}`, `--working-directory=${checkedPath(plan.cwd)}`,
     ...properties.flatMap(property => ['--property', property]),
     ...Object.entries(plan.environment).sort().map(([name, value]) => `--setenv=${name}=${value}`), '--', ...command];
@@ -84,15 +88,40 @@ export function sandboxArguments(sandbox: Sandbox, plan: SandboxPlan, command: s
 
 export const sandboxPath = (node: string) => `${checkedPath(dirname(node))}:${systemPath}`;
 
+export type SandboxRun = SpawnSyncReturns<string> & { abnormal: boolean };
+
+// systemd-run --wait exits with 1 after a core dump, an OOM kill, or a timeout, as after a failing test. Only the unit
+// result from systemd shows that the main process exited normally; a test cannot write it.
+function exitedNormally(sandbox: Sandbox, unit: string, status: number): boolean {
+  const shown = elevated(sandbox, [tools.systemctl, 'show', '--property=Result', '--property=ExecMainCode',
+    '--property=ExecMainStatus', unit]);
+  const values = new Map((shown.stdout ?? '').split('\n').map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  // ExecMainCode 1 is CLD_EXITED; a signal or a core dump has 2 or 3.
+  return !shown.error && shown.status === 0 && values.get('Result') === 'exit-code' && values.get('ExecMainCode') === '1' &&
+    values.get('ExecMainStatus') === String(status);
+}
+
 // Stopping systemd-run does not stop the unit. RuntimeMaxSec also applies if the validator exits before cleanup.
-export function runSandboxed(sandbox: Sandbox, plan: SandboxPlan, command: string[], timeoutMs: number): SpawnSyncReturns<string> {
+export function runSandboxed(sandbox: Sandbox, plan: SandboxPlan, command: string[], timeoutMs: number): SandboxRun {
+  const unit = `${plan.unit}.service`;
   try {
-    return spawnSync(sandbox.sudo, sandboxArguments(sandbox, plan, command, timeoutMs),
+    const result = spawnSync(sandbox.sudo, sandboxArguments(sandbox, plan, command, timeoutMs),
       { encoding: 'utf8', env: { PATH: systemPath }, timeout: timeoutMs, maxBuffer: 64_000_000 });
+    const abnormal = Boolean(result.error) || result.signal !== null ||
+      (result.status !== 0 && !exitedNormally(sandbox, unit, result.status ?? -1));
+    return { ...result, abnormal };
   } finally {
-    spawnSync(sandbox.sudo, ['-n', tools.systemctl, 'stop', `${plan.unit}.service`], { stdio: 'ignore', env: { PATH: systemPath },
-      timeout: 120_000 });
+    for (const verb of ['stop', 'reset-failed']) {
+      spawnSync(sandbox.sudo, ['-n', tools.systemctl, verb, unit], { stdio: 'ignore', env: { PATH: systemPath }, timeout: 120_000 });
+    }
   }
+}
+
+// V8 creates each coverage file with mode 0600, so the runner user cannot read the files of the test user. After the
+// unit stops, the test user makes its own outputs readable. chmod -R does not follow a link that it finds.
+export function shareOutputs(sandbox: Sandbox, directories: string[]): void {
+  elevate(sandbox, [tools.chmod, '-R', 'go+rX', '--', ...directories.map(checkedPath)],
+    { user: sandbox.user, step: 'output collection' });
 }
 
 // The test user wrote these files, so a reader accepts only regular files and never follows a symbolic link.
@@ -201,7 +230,8 @@ function gatherFacts(spec: ProbeSpec): ProbeFacts {
   const sudo = spawnSync('/usr/bin/sudo', ['-n', 'true'], { stdio: 'ignore', timeout: 30_000 });
   return { user: userInfo().username, uid: process.getuid?.() ?? -1, gid: process.getgid?.() ?? -1, status,
     interfaces: Object.keys(networkInterfaces()).sort(), sudo: sudo.error ? null : sudo.status,
-    files: each(spec.readOnlyFiles, path => () => closeSync(openSync(path, 'r+'))),
+    // A write open of a running program can fail with ETXTBSY before the kernel checks the read-only mount.
+    files: each(spec.readOnlyFiles, path => () => accessSync(path, constants.W_OK)),
     directories: each(spec.readOnlyDirectories, create),
     hidden: each(spec.hidden, path => () => { statSync(path); }),
     writable: each(spec.writable, create) };

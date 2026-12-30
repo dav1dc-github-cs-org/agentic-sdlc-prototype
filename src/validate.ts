@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { isRepairableSourcePath, isSafePath } from './changes.ts';
 import { policySchema, type Blocker, type Policy } from './contracts.ts';
 import { collectCoverage, prepareSandbox, probeFile, readUntrusted, runSandboxed, sandboxDirectories, sandboxFromEnvironment,
-  sandboxPath, type ProbeSpec, type Sandbox } from './sandbox.ts';
+  sandboxPath, shareOutputs, type ProbeSpec, type Sandbox, type SandboxRun } from './sandbox.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const percentage = z.number().finite().min(0).max(100);
@@ -615,6 +615,15 @@ function sourceFailure(changed: { path: string; missing: boolean }[], policy: Po
     ['Change the tests so that they do not write, move, or delete measured source files', 'Write test data to a temporary directory']);
 }
 
+// The runner reads workflow commands on both streams, and candidate code controls this output. One stream with a token that
+// is made after the child exits stops command processing, because the runner shares that state across its stream readers.
+export function replay(result: Pick<SpawnSyncReturns<string>, 'stdout' | 'stderr'>): void {
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+  if (!output) return;
+  const token = randomUUID();
+  process.stdout.write(`::stop-commands::${token}\n${output}${output.endsWith('\n') ? '' : '\n'}::${token}::\n`);
+}
+
 export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false, sandbox?: Sandbox): Coverage {
   const files = globSync(policy.testPaths, { cwd: checkout }).sort();
   if (!files.length || files.length > 1000) throw new Error('No tests discovered or test-file limit exceeded');
@@ -623,17 +632,13 @@ export function runTestSuite(checkout: string, policy: Policy, reports: string, 
   mkdirSync(reports, { recursive: true });
   const environment = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'CI']
     .flatMap(name => process.env[name] === undefined ? [] : [[name, process.env[name]!]]));
-  const echo = (result: SpawnSyncReturns<string>) => {
-    process.stdout.write(result.stdout ?? '');
-    process.stderr.write(result.stderr ?? '');
-  };
   // Only trusted tools run here: the compiler reads the candidate, and c8 reads the collected coverage data.
   const execute = (args: string[], failed: string, classify?: (stdout: string) => ScannerFailure | undefined) => {
     const result = spawnSync(process.execPath, args, {
       cwd: directory, encoding: 'utf8', timeout: 600_000, maxBuffer: 64_000_000,
       env: environment,
     });
-    echo(result);
+    replay(result);
     if (result.error) throw new Error(`Typecheck or test execution could not complete: ${result.error.message}`);
     if (result.status !== 0) throw (diagnose && result.signal === null ? classify?.(result.stdout ?? '') : undefined) ?? new Error(failed);
   };
@@ -643,13 +648,13 @@ export function runTestSuite(checkout: string, policy: Policy, reports: string, 
   try {
     const result = suite.run([process.execPath, '--test', '--test-reporter=spec', '--test-reporter-destination=stdout',
       '--test-reporter=tap', `--test-reporter-destination=${join(suite.tap, 'tests.tap')}`, ...files]);
-    echo(result);
+    replay(result);
     if (result.error) throw new Error(`Typecheck or test execution could not complete: ${result.error.message}`);
     const report = readUntrusted(join(suite.tap, 'tests.tap'), 64 * 1024 * 1024)?.toString('utf8');
     if (report !== undefined) writeFileSync(join(reports, 'tests.tap'), report);
     // Only a normal failing exit with parsed evidence proves a candidate defect; a signal or unparsed output does not.
     if (result.status !== 0) {
-      throw (diagnose && !suite.abnormal(result) && report !== undefined ? testFailure(report, directory, policy) : undefined) ??
+      throw (diagnose && !result.abnormal && report !== undefined ? testFailure(report, directory, policy) : undefined) ??
         new Error('Typecheck or test execution failed');
     }
     collectCoverage(suite.raw, join(reports, 'raw'));
@@ -660,8 +665,7 @@ export function runTestSuite(checkout: string, policy: Policy, reports: string, 
   return coverageSchema.parse(JSON.parse(readFileSync(join(reports, 'coverage-summary.json'), 'utf8')));
 }
 
-interface Suite { raw: string; tap: string; run(command: string[]): SpawnSyncReturns<string>;
-  abnormal(result: SpawnSyncReturns<string>): boolean; close(): void }
+interface Suite { raw: string; tap: string; run(command: string[]): SandboxRun; close(): void }
 
 // Tests write raw V8 coverage and TAP only to these directories; c8 never runs in a test process. In the sandbox, the
 // tests run as the test user in a unit that sees the checkout read-only, after a probe in the same unit checks that.
@@ -672,9 +676,12 @@ function openSuite(directory: string, testFile: string, environment: Record<stri
     const [raw, tap] = [join(work, 'raw'), join(work, 'tap')];
     mkdirSync(raw);
     mkdirSync(tap);
-    return { raw, tap, abnormal: result => result.signal !== null, close: () => rmSync(work, { recursive: true, force: true }),
-      run: ([command, ...args]) => spawnSync(command!, args, { cwd: directory, encoding: 'utf8', timeout: 600_000,
-        maxBuffer: 64_000_000, env: { ...environment, NODE_V8_COVERAGE: raw } }) };
+    return { raw, tap, close: () => rmSync(work, { recursive: true, force: true }),
+      run: ([command, ...args]) => {
+        const result = spawnSync(command!, args, { cwd: directory, encoding: 'utf8', timeout: 600_000,
+          maxBuffer: 64_000_000, env: { ...environment, NODE_V8_COVERAGE: raw } });
+        return { ...result, abnormal: result.signal !== null };
+      } };
   }
   prepareSandbox(sandbox);
   const { raw, tap } = sandboxDirectories(sandbox, ['raw', 'tap']) as { raw: string; tap: string };
@@ -692,9 +699,11 @@ function openSuite(directory: string, testFile: string, environment: Record<stri
       clean(`${probe.stdout ?? ''} ${probe.stderr ?? ''}`, 2000) || probe.error?.message || `exit ${probe.status}`}`);
   }
   process.stdout.write(probe.stdout ?? '');
-  // systemd-run exits with 255 when a signal stopped the unit's main process.
-  return { raw, tap, abnormal: result => result.signal !== null || result.status === 255, close: () => undefined,
-    run: command => runSandboxed(sandbox, plan(`sdlc-tests-${randomUUID()}`, { NODE_V8_COVERAGE: raw }), command, 600_000) };
+  return { raw, tap, close: () => undefined, run: command => {
+    const result = runSandboxed(sandbox, plan(`sdlc-tests-${randomUUID()}`, { NODE_V8_COVERAGE: raw }), command, 600_000);
+    shareOutputs(sandbox, [raw, tap]);
+    return result;
+  } };
 }
 
 // Candidate code runs in this job and writes the test report that its outputs come from, so the check result accepts
