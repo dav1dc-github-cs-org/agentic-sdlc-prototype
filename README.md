@@ -209,8 +209,11 @@ for commands, bounds, deployment, and retained-work recovery.
 Use Node.js 24.8 or newer and npm. Docker is not required locally. The hosted
 Agentic Workflow uses GitHub's sandboxing on Actions runners. Before the sandbox
 starts, the agent job installs the source's locked dependencies with lifecycle
-scripts disabled, so agents can run the source's checks but cannot reach a
-package registry.
+scripts disabled, so agents can run the source's checks. The sandbox firewall
+admits GitHub hosts, gh-aw's default hosts, and one npm registry,
+`registry.npmjs.org`, so agents can download and run code, but a package that
+they install never reaches a result; see
+[Trust Boundaries and Scope](docs/architecture.md#trust-boundaries-and-scope).
 
 ```sh
 npm ci --ignore-scripts

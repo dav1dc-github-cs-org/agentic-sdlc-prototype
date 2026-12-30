@@ -300,8 +300,8 @@ test('target read access stays in the Reader-zone source job and never reaches c
   assert.equal(agentSteps[origin]!.run,
     `git -C source remote set-url origin "$GITHUB_WORKSPACE/${download!.with!.path}/${bundleFile}"`);
   assert.ok(!agentSteps.slice(origin + 1, execution).some(step => step.name === 'Configure Git credentials'));
-  // The agent firewall admits only allow-listed registries, so both modes install source dependencies before it
-  // starts and before prepare restores checkpoints, without secrets or lifecycle scripts.
+  // The agent firewall admits no npm registry but registry.npmjs.org, so both modes install source dependencies
+  // before it starts and before prepare restores checkpoints, without secrets or lifecycle scripts.
   const install = agentSteps.findIndex(step => step.name === 'Install source dependencies without lifecycle scripts');
   assert.ok(agentRestore < install && install < prepareStep && prepareStep < execution);
   assert.equal(agentSteps[install]!.if, undefined);
@@ -345,6 +345,30 @@ test('agent dependency install stays out of the collected worker result', () => 
     writeFileSync(join(source, 'feature.ts'), 'export const feature = 1;\n');
     assert.deepEqual(collectChanges(source, sha, 'code', policy), [{ path: 'feature.ts', content: 'export const feature = 1;\n' }]);
   } finally { rmSync(workspace, { recursive: true, force: true }); }
+});
+
+test('the agent firewall admits one npm registry, as the prompt and docs state', () => {
+  const source = readFileSync('.github/workflows/sdlc-agent.md', 'utf8');
+  assert.deepEqual(parse(source.split('---')[1]!).network.allowed, ['defaults', 'github', 'registry.npmjs.org', 'github.github.io']);
+  const lists: string[][] = [];
+  for (const job of Object.values(read('sdlc-agent.lock.yml').jobs) as { steps?: { run?: string; env?: Record<string, string> }[] }[]) {
+    for (const step of job.steps ?? []) {
+      if (step.env?.GH_AW_ALLOWED_DOMAINS) lists.push(step.env.GH_AW_ALLOWED_DOMAINS.split(','));
+      const firewall = /\\"allowDomains\\":\[([^\]]*)\]/.exec(step.run ?? '');
+      if (firewall) lists.push(JSON.parse(`[${firewall[1]!.replaceAll('\\"', '"')}]`) as string[]);
+    }
+  }
+  // The agent firewall, and the link redaction of the agent output and of the safe outputs.
+  assert.equal(lists.length, 3);
+  for (const domains of lists) {
+    assert.deepEqual(domains.filter(domain => /npm|yarn|bower|jsr\.io|deno|esm\.sh|jsdelivr|unpkg|bun\.sh|nodejs|nodesource/.test(domain)),
+      ['registry.npmjs.org']);
+  }
+  for (const file of ['.github/workflows/sdlc-agent.md', 'README.md', 'docs/architecture.md', 'docs/operations.md']) {
+    const text = readFileSync(file, 'utf8').replace(/\s+/g, ' ');
+    assert.ok(text.includes('`registry.npmjs.org`'), `${file} must name the admitted registry`);
+    assert.doesNotMatch(text, /cannot reach (a |the )?(package )?regist|blocks the registry|without registry access/, file);
+  }
 });
 
 test('cost accounting stays bound to the compiler and policy it measures', () => {

@@ -130,7 +130,7 @@ automatically waive a gate.
 
 The hosted agent runtime uses sandbox containers. Before the sandbox starts, the
 agent job installs the source's locked dependencies with lifecycle scripts
-disabled, so agents can run the source's checks without registry access; see
+disabled, so agents can run the source's checks without an install; see
 [Trust Boundaries and Scope](#trust-boundaries-and-scope). Local development and
 documentation rendering do not require Docker. Deterministic check jobs are
 separate Actions jobs, not additional Copilot agents.
@@ -1725,9 +1725,37 @@ checkpoint is restored, so npm reads only the registered commit's manifests,
 lockfile, and `.npmrc`, which are all protected paths. No package code runs.
 The step also lists `/node_modules/` in the source repository's local Git
 exclude file, so installed files never enter a worker result, even when the
-source does not ignore them. Inside the firewall, the agent can run the
-source's checks with those packages but cannot reach a registry, so it cannot
-add or replace a package.
+source does not ignore them. Inside the firewall, the agent runs the source's
+checks with those packages.
+
+The agent firewall admits GitHub hosts, gh-aw's default hosts for certificates
+and Ubuntu packages, and one npm registry, `registry.npmjs.org`, where research
+reads the archives of a proposed dependency. So the agent can download a
+package or other code and run it in the sandbox. It cannot change the packages
+of a result: manifests, lockfiles, and `.npmrc` are protected paths, the local
+exclude keeps `node_modules/` out of every result, and the check jobs install
+only the committed lockfile.
+
+Code that the agent downloads runs with the agent's access, so the container
+must hold no credential. With gh-aw v0.88.7 and its firewall v0.28.14, the
+container receives the environment of the runner and the agent step except
+`COPILOT_GITHUB_TOKEN`, `GITHUB_MCP_SERVER_TOKEN`,
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `ACTIONS_ID_TOKEN_REQUEST_URL`,
+`GH_AW_MAX_AI_CREDITS`, and `MCP_GATEWAY_AGENT_ID`. The other variables are
+configuration values, such as paths, URLs, model names, limits, and the Git
+identity. Inference goes through the firewall's API proxy with a placeholder
+key, and GitHub tools go through the MCP gateway, so both tokens stay outside
+the container. A generated step writes the workflow token, which can read this
+repository and make Copilot requests, into the `origin` URL of `source/`. In
+target mode, a later step replaces that URL with the bundle path. In both
+modes, the generated `Clean credentials` step removes credentials from every
+`.git/config` under the workspace and `/tmp` before the agent starts, but gh-aw
+lets the job continue when that step fails. The firewall documents that it
+hides common credential files in the home directory and the Docker socket.
+This record comes from the compiled workflow and the pinned scripts, not from a
+live run. The firewall limits where data can go, not whether data leaves:
+GitHub and the registry accept writes with a credential that untrusted content
+supplies.
 
 Anyone who can read this repository can read target content mirrored here,
 including issue text, plans, logs, bundles, and other artifacts. The controller

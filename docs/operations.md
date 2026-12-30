@@ -277,7 +277,10 @@ Read-only repository access uses the workflow token in either mode.
 The generated workflow uses sandbox containers on GitHub-hosted runners. Before
 the sandbox starts, a step installs the source's locked dependencies with
 `npm ci --ignore-scripts`, outside the agent firewall, so the agent can run the
-source's checks; the agent itself still cannot reach a package registry. Docker
+source's checks. The firewall admits GitHub hosts and one npm registry,
+`registry.npmjs.org`, so the agent can download code, but a package that it
+installs never reaches a result; see
+[Trust Boundaries and Scope](architecture.md#trust-boundaries-and-scope). Docker
 is not a local development requirement. Do not run untrusted candidate tests
 on a persistent runner with organization credentials or access to production.
 
@@ -682,9 +685,10 @@ repository, so agents see the target issue only through lifecycle state.
   CodeQL for JavaScript and TypeScript. Other stacks are blocked, not waived.
 - **Registry:** every package in the target's lockfile must download from
   GitHub-hosted runners without credentials. The agent and test jobs install
-  the target's dependencies there, and no job passes a registry token. The
-  agent firewall still blocks the registry while the agent runs, so the agent
-  can run the target's checks but cannot add a package.
+  the target's dependencies there, before the agent firewall starts, and no job
+  passes a registry token. While the agent runs, the firewall admits one npm
+  registry, `registry.npmjs.org`. The agent runs the target's checks with the
+  installed packages, and a package that it installs never reaches a result.
 - **Ignored output:** the target's `.gitignore` must ignore the output of its
   checks, such as `coverage/` and build directories. Agents run those checks,
   and the worker treats every untracked file that Git does not ignore as a
@@ -1188,12 +1192,13 @@ choice follows the normal amendment path; before the first plan approval, use
 maintainer to supply the required tooling, permission, or protected-path access.
 It is never reclassified as a baseline defect based on its paths and never
 enables the maintenance worker. After the prerequisite is available, explicitly
-amend or revise the plan to restart affected work. When the gap is a package
-that the agent could not install or a check that it could not run, first open
-the agent run and confirm that the `Install source dependencies without
-lifecycle scripts` step passed. The agent cannot install packages itself, so a
-fix belongs in the source's protected manifests or in the registry access
-described in [Target Requirements](#target-requirements).
+amend or revise the plan to restart affected work. When the gap is a missing
+package or a check that the agent could not run, first open the agent run and
+confirm that the `Install source dependencies without lifecycle scripts` step
+passed. The agent is told not to install packages, and a package that it
+installs never reaches a result, so a fix belongs in the source's protected
+manifests or in the registry access described in
+[Target Requirements](#target-requirements).
 
 ### Scoped Amendments
 
