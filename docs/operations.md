@@ -44,9 +44,9 @@ needs the App made public. Give it these repository permissions:
 | --- | --- | --- |
 | Contents | Read and write | State branch and approved feature commits |
 | Issues | Read and write | Intake, comments, task links, closure |
-| Pull requests | Read and write | Final PR and advisory review |
+| Pull requests | Read and write | Feature PR, advisory review, and optional review requests, draft changes, replies and thread resolution |
 | Actions | Read and write | Dispatch, cancel, and inspect registered workers |
-| Checks | Read and write | Commit-bound completion check |
+| Checks | Read and write | Commit-bound completion check and optional Copilot review check polling |
 | Metadata | Read | Repository identity and permission queries |
 
 Do not grant Administration permission. Do not give this App a bypass on the
@@ -443,6 +443,13 @@ Disable automatic merge. Feature PRs are published only after all required gates
 separate maintenance draft PRs need an explicit writer command and normal review.
 The prototype does not decide whether humans should merge either kind of PR.
 
+> [!WARNING]
+> With [PR feedback](#pr-feedback-rounds), the controller can resolve a fixed
+> Copilot thread. That can satisfy `required_review_thread_resolution` without
+> a human. Set `resolveFixedBotThreads` to `false` if humans must resolve the
+> threads. Keep `require_last_push_approval` on for human approval after the
+> last push. Also keep stale-review dismissal and strict required checks on.
+
 ## 4. Install and Enable
 
 Run the local verification in the [README](../README.md). Review the Markdown
@@ -543,7 +550,8 @@ source and existing baseline tests are protected.
    the baseline suite and before the candidate suite.
 8. Confirm no feature PR exists before all gates pass.
 9. Inspect the final PR's plan hash, current-commit evidence, advisory review,
-   and `SDLC / Complete` check. Review and merge it yourself.
+   and `SDLC / Complete` check. If enabled, complete the
+   [feedback pilot](#feedback-pilot) first. Review and merge the final head yourself.
 10. Confirm the epic and child tasks close after merge.
 
 Also test pausing an in-flight job and a deliberately failing test on a disposable
@@ -553,6 +561,116 @@ fail with `ENETUNREACH`. A test that prints `::set-output name=blocker::x` must
 not change the outputs of the `tests` job. Do not treat local mocks as evidence
 that live credentials, billing, network policies, CodeQL licensing, or Copilot
 behavior work in your organization.
+
+## PR Feedback Rounds
+
+Feedback is off when `prFeedback` is absent. To enable it, add this member
+to the existing [control policy](../.github/sdlc/policy.json) through a
+reviewed change. Do not replace the rest of the policy. The setting applies
+to this repository and all registered targets.
+
+```json
+{
+  "prFeedback": {
+    "autoRound": true,
+    "sources": ["copilot_review", "pipeline_codeql"],
+    "maxRounds": 3,
+    "settleMinutes": 60,
+    "resolveFixedBotThreads": true
+  }
+}
+```
+
+Select one or both sources, without duplicates. `maxRounds` is 1 to 10,
+including the automatic round and any rounds with no findings. `settleMinutes`
+is 1 to 1,440 and defaults to 60. No new App permission or webhook is needed.
+Copilot code review requires access in the PR repository. Review requests
+can use the actor's Copilot quota or AI credits. See
+[target setup](target-setup.md#copilot-code-review).
+
+With `autoRound: true`, the controller registers round 1 when it publishes
+the feature PR. It polls on the normal reconciliation schedule, not on a
+dedicated runner. A new review, push, or change from draft to ready cannot
+authorize another round. With `autoRound: false`, the first round also
+requires a command.
+
+Use the exact command shown in `Controls:` on the **parent issue**. For
+example, after round 1, the requester or a maintainer with repository write
+access can post this new, unedited comment:
+
+```text
+/sdlc address r2
+```
+
+Use `r1` for a manual first round. The command requires `pr_open`, the next
+number within the limit, no active round or job, and the controller's head
+commit. PR comments are not commands. No other `/sdlc` command works in
+`pr_open`. For work outside the plan, open a separate issue, not an amendment.
+
+### What to Expect
+
+The controller waits for the selected sources on the published commit.
+Copilot needs a bot review and a completed `copilot-pull-request-reviewer`
+check there. The controller requests a review if none exists or is pending.
+Pipeline CodeQL uses the advisory list from that commit's passing scan,
+not GitHub code scanning alerts or AI Scan. Errors, unclassified findings
+and security severity 7 or higher still block publication.
+
+At the deadline the controller uses only completed sources. The issue status
+names incomplete sources, omitted entries, and findings already addressed
+in earlier rounds. A round accepts up to 30 entries within 24,000 serialized
+characters, including separate thread references. It ignores human, resolved,
+outdated and other-commit threads. It does not process the review overview.
+
+No new findings means no jobs. Otherwise a read-only `review` job triages
+each finding. A round with no fixes costs one job and posts its summary on
+the issue. A typical repair costs eight jobs: triage, coding, `scan`,
+`security`, `test`, `validate`, `document`, and `review`. Changes from tests
+or documentation and further repairs can add jobs. All count toward the
+same `maxJobs` limit (40 here). The initial feedback repair does not use
+`maxRepairs`. Further repairs requested by gates do.
+
+The controller makes the original PR a draft before pushing fixes. The
+new head needs all six gates, a new advisory review with the round summary,
+and `SDLC / Complete` before the controller marks the PR ready. The PR body
+still describes the commit and costs at creation. Read the new review for
+CodeQL verdicts, which have no thread. Check the issue for current costs.
+
+After successful processing the controller replies once per collected open
+thread. A `fix` reply names the job and gated commit. A `decline` explains
+the evidence. An `out_of_scope` reply suggests a separate issue. A `duplicate`
+refers to its primary finding. Only fixed Copilot threads and duplicates of
+fixed and resolved Copilot findings qualify for automatic resolution.
+No verdict dismisses an alert or suppresses a scanner result.
+
+### Feedback Troubleshooting
+
+| Observation | Action |
+| --- | --- |
+| Waiting for Copilot | Check the review commit and check run. HTTP `409` means a request is pending. For `422`, request a Copilot review on the PR manually before the deadline. |
+| `pipeline_codeql` incomplete | Inspect the registered scan's `advisories` output. A missing receipt is not a confirmed empty list. Do not substitute an unrelated scan. |
+| No next command | Check `pr_open`, the active round, `maxRounds`, and the PR head. A new review does not restart the controller. |
+| Outside push | The controller discards the findings and stops. Continue through human review. Do not copy the old check to the new commit. |
+| Blocked while the PR is a draft | Inspect the gate and remaining budgets. If a gate exhausts eligible repairs, a writer can use `/sdlc retry` to resume `coding` with the same scope. The new head has no completion check. Do not mark the PR ready to bypass the gates. |
+| Changed scope, trusted paths, or required baseline repair | Handle the prerequisite separately. Feedback cannot amend the published plan or change the baseline. Retry cannot override these checks. |
+| Interrupted publication or reply | Let the next reconciliation resume from the saved round and check the original PR, commit and reply markers. Do not rerun a worker or edit state. |
+
+### Feedback Pilot
+
+1. Confirm the App can request a Copilot review on a disposable PR it created.
+   Record any `422` response and try the human request path.
+2. If using a `copilot_code_review` ruleset, check whether it runs for an
+   App-authored PR. Measure the delay until the review and check both finish.
+   Compare that delay and the polling interval with the 60-minute default.
+3. Confirm the issue shows the correct source head and any missing sources.
+   Check that a zero-finding round uses no jobs.
+4. For an accepted fix, confirm the PR becomes a draft before the push.
+   Verify all six gates, the review, and the completion check on the new
+   head before the PR becomes ready. Inspect each reply and resolution.
+5. Check whether the draft or ready transition requests another review.
+   Confirm no second round starts until the authorized issue command.
+   Check that a stale round number is rejected and human approval is still
+   required after the last push.
 
 ## Registered Targets
 
@@ -746,7 +864,7 @@ repository, so agents see the target issue only through lifecycle state.
 ### Exposure and Trust Domains
 
 Anyone who can read this repository can read what the pipeline mirrors from a
-target: issue text and plans in state, worker logs, source bundles, and other
+target: issue text, plans and collected feedback in state, worker logs, source bundles, and other
 Actions artifacts. Before each source fetch and each reconciliation, the
 controller refuses a target whose repository ID or name no longer matches the
 registry, or that is less visible than this repository, ranked private,
@@ -1007,6 +1125,14 @@ Older strict readers cannot load the new fields or phases. Drain old runs and
 deploy controller, worker, policy, profiles, Markdown workflow and generated
 lockfile together. Preserve these readers in any rollback.
 
+PR feedback adds optional `prFeedback`, scan evidence `advisories`, the
+`triaging` phase, and job purpose `pr_feedback` with `findingsHash` to version 2.
+Version 1 rejects `prFeedback`. Records without it load unchanged. Enabling
+the policy does not start automatic rounds on existing PRs or reconstruct
+old advisory receipts. Drain old runs before deploying the controller,
+worker, review profile, checks workflow, agent Markdown and generated lockfile
+together. Retain support for these records in any rollback.
+
 Quiescent finished records add optional `quiescent: true` to version 2. The
 controller sets it on a `merged` lifecycle, or a `cancelled` lifecycle without
 a feature PR, after its pending costs settle and its final status comment write
@@ -1116,9 +1242,10 @@ be run manually from the Actions tab, optionally for one issue, one
 - Structured failures are classified using path policy and diagnostic evidence.
   Legacy repair feedback retains its bounded coding path; missing or malformed
   results consume infrastructure attempts.
-- Use `/sdlc retry` only for eligible infrastructure or legacy blocks after
-  correcting the cause. Structured approval, maintenance, unsafe-output and
-  exhausted-recovery records reject unchanged retries. Do not use GitHub's rerun button on
+- Use `/sdlc retry` only for eligible infrastructure or legacy blocks, or the
+  [feedback gate repair](#feedback-troubleshooting) described above.
+  Structured approval, maintenance, unsafe-output and other exhausted
+  recoveries reject unchanged retries. Do not use GitHub's rerun button on
   worker jobs: rerun attempts are deliberately excluded from trusted results.
 - The status comment's `Controls:` line lists only the commands that the
   current state accepts. For example, it omits `/sdlc retry` while a recovery
@@ -1132,7 +1259,7 @@ be run manually from the Actions tab, optionally for one issue, one
   controller records the comment and does not read edited comments, so post the
   corrected command as a new comment. The same comment from any other account
   stays an ordinary comment, with no reply and no state write.
-- If the default branch name changes, use full `/sdlc revise ...`. For scope or
+- Before PR publication, if the default branch name changes, use full `/sdlc revise ...`. For scope or
   protected-path changes, choose a scoped amendment or full revision and approve
   the new plan. A trusted-baseline amendment requires a maintainer. Movement outside
   protected paths is adopted as the trusted workflow revision between jobs;
@@ -1154,6 +1281,10 @@ the links, not perpetual copies of expiring artifacts. Adjust retention for
 your audit needs through a reviewed workflow change.
 
 ### Structured Recovery
+
+The amendment and baseline maintenance routes below apply before publication.
+During PR feedback, these requirements block the round instead. See
+[Feedback Troubleshooting](#feedback-troubleshooting).
 
 Workers report `blocker.category`, `scope`, affected `paths`, the conflicting
 `constraint`, structured `diagnostics`, and proposed `remedies`. The controller

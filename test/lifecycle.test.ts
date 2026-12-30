@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { approvePlan, makePlan } from '../src/domain.ts';
+import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { lifecycleSchema, policySchema, type Cost, type PlanPolicy } from '../src/contracts.ts';
+import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, describeAmendment, recordRevision, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask,
   validateRequirementCoverage } from '../src/recovery.ts';
 import {
@@ -27,6 +28,50 @@ function approvedState() {
   state.tasks = structuredClone(tasks);
   return state;
 }
+
+test('feedback binds both the reviewed findings and the accepted fixes to the registered execution', async () => {
+  const state = approvedState();
+  state.phase = 'pr_open';
+  state.headSha = finalSha;
+  state.prNumber = 126;
+  for (const task of state.tasks) task.completed = true;
+  const enabled = policySchema.parse({ ...policy, prFeedback: { autoRound: true, sources: ['copilot_review'],
+    maxRounds: 2, resolveFixedBotThreads: false } });
+  beginFeedback(state, enabled, 1, 'auto', at);
+  const round = state.prFeedback!;
+  await collectFindings(round, (async function* () {
+    for (let line = 1; line <= 30; line += 1) {
+      yield { thread: { id: `thread-${line}`, commentId: line }, text: 'Review text', path: 'apps/feature.ts', line };
+    }
+  })());
+  state.phase = 'triaging';
+  const triage = startJob(state, 'review', at);
+  triage.runId = 11;
+  assert.equal(assertCurrentResult(state, triage.id, finalSha, 11), triage);
+  const stale = structuredClone(state);
+  stale.prFeedback!.findings[0]!.text = 'Changed';
+  stale.job!.findingsHash = stale.prFeedback!.findingsHash = digest(stale.prFeedback!.findings);
+  assert.throws(() => assertCurrentResult(stale, triage.id, finalSha, 11), /Execution breakdown changed/);
+  state.job = undefined;
+  acceptTriage(state, round.findings.map(item => ({ id: item.id, verdict: 'fix', rationale: 'x'.repeat(1000), evidence: ['test'] })));
+  const job = startJob(state, 'code', at);
+  job.runId = 12;
+  assert.equal(job.taskId, null);
+  assert.ok(job.feedback.length <= 24000);
+  assert.match(job.feedback, /"id":"F30"/);
+  const stored = lifecycleSchema.parse(JSON.parse(JSON.stringify(state)));
+  assert.equal(assertCurrentResult(stored, job.id, finalSha, 12), stored.job);
+  stored.prFeedback!.verdicts[0]!.verdict = 'decline';
+  assert.throws(() => assertCurrentResult(stored, job.id, finalSha, 12), /Execution breakdown changed/);
+  state.phase = 'reviewing';
+  assert.throws(() => assertCurrentResult(state, job.id, finalSha, 12), /Invalid PR feedback repair/);
+  state.job = undefined;
+  state.phase = 'publishing';
+  assert.throws(() => assertPublishable(state), /feedback repair/);
+  state.phase = 'pr_open';
+  round.status = 'done';
+  assert.throws(() => beginFeedback(state, enabled, 2, 'auto', at), /not authorized/);
+});
 
 test('structured recovery verifies baseline ownership and stops identical deterministic repairs', () => {
   const state = approvedState();

@@ -6,8 +6,9 @@ import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
 import { GitHub, decodeCostArchive, decodeReportArchive, neutralizeClosingKeywords } from '../src/github.ts';
 import { Controller, RetryablePlatformError } from '../src/controller.ts';
-import { policySchema } from '../src/contracts.ts';
-import { createLifecycle, startJob, type Lifecycle } from '../src/lifecycle.ts';
+import { policySchema, type Policy } from '../src/contracts.ts';
+import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
+import { createLifecycle, recordChange, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
 
@@ -15,10 +16,10 @@ const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.j
 const baseSha = 'a'.repeat(40);
 const newSha = 'b'.repeat(40);
 
-function api(handler: (method: string, path: string, body: Record<string, unknown>) => unknown) {
+function api(handler: (method: string, path: string, body: Record<string, unknown>, query: URLSearchParams) => unknown) {
   return new Octokit({ request: { fetch: async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
-    const result = handler(init?.method ?? 'GET', decodeURIComponent(url.pathname), init?.body ? JSON.parse(String(init.body)) : {});
+    const result = handler(init?.method ?? 'GET', decodeURIComponent(url.pathname), init?.body ? JSON.parse(String(init.body)) : {}, url.searchParams);
     const response = result instanceof Response ? result :
       new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } });
     Object.defineProperty(response, 'url', { value: url.href });
@@ -50,7 +51,7 @@ function publishable() {
   return state;
 }
 
-function recoveryRepository(state: Lifecycle) {
+function recoveryRepository(state: Lifecycle, feature?: ReturnType<typeof featurePull>) {
   const targetSha = 'c'.repeat(40);
   const entry = (path: string, content: string) => ({ path, mode: '100644', type: 'blob',
     sha: createHash('sha1').update(`blob ${Buffer.byteLength(content)}\0${content}`).digest('hex') });
@@ -110,6 +111,7 @@ function recoveryRepository(state: Lifecycle) {
       }
       return { object: { sha: body.sha } };
     }
+    if (feature && path.endsWith(`/pulls/${feature.number}`)) return feature;
     if (path.endsWith('/pulls')) {
       if (method === 'GET') return pulls;
       assert.equal(body.draft, true);
@@ -703,6 +705,277 @@ test('an unrelated pull request found by pagination blocks publication', async (
     },
   } as unknown as Octokit);
   await assert.rejects(github.publish(state), /unrelated pull request/);
+});
+
+const feedbackPolicy: Policy = { ...policy, prFeedback: { autoRound: true, sources: ['copilot_review', 'pipeline_codeql'],
+  maxRounds: 3, settleMinutes: 60, resolveFixedBotThreads: true } };
+const reviewer = 'copilot-pull-request-reviewer';
+const copilot = { __typename: 'Bot', login: reviewer };
+const rootComment = { author: copilot, body: 'Review text', fullDatabaseId: '4567890123', pullRequestReview: { commit: { oid: newSha } } };
+const thread = { id: 'PRRT_1', commentId: 4567890123 };
+
+function feedbackState() {
+  const state = publishable();
+  state.phase = 'pr_open';
+  state.prNumber = 126;
+  beginFeedback(state, feedbackPolicy, 1, 'auto', '2026-09-08T12:00:00Z');
+  return state;
+}
+
+function featurePull(state: Lifecycle) {
+  return { number: 126, node_id: 'PR_126', user: { login: 'sdlc[bot]' }, draft: false, state: 'open',
+    body: `<!-- sdlc:feature:123:${state.plan!.hash} -->\nApproved`, base: { ref: state.baseBranch },
+    head: { ref: state.branch, sha: state.headSha } };
+}
+
+test('the feedback push requires a persisted intent, an open draft and the exact registered commit on retry', async () => {
+  const state = feedbackState();
+  const pull = featurePull(state);
+  const fixture = recoveryRepository(state, pull);
+  const ref = `heads/${state.branch}`;
+  fixture.refs.set(ref, newSha);
+  const round = state.prFeedback!;
+  await collectFindings(round, (async function* () {
+    yield { thread, path: 'apps/new.js', text: 'Fix the feature' };
+  })());
+  state.phase = 'triaging';
+  startJob(state, 'review', round.startedAt);
+  state.job = undefined;
+  acceptTriage(state, [{ id: 'F1', verdict: 'fix', rationale: 'Within scope', evidence: ['line 1'] }]);
+  const job = startJob(state, 'code', round.startedAt);
+  const changes = [{ path: 'apps/new.js', content: 'Fixed' }];
+  const record = async (sha: string) => {
+    assert.equal(fixture.refs.get(ref), newSha);
+    round.pendingPush = { jobId: job.id, sha };
+  };
+  await assert.rejects(fixture.github.applyChanges(state, job, changes), /Missing feedback publication intent/);
+  await assert.rejects(fixture.github.applyChanges(state, job, changes, record), /draft PR changed/);
+  pull.draft = true;
+  await assert.rejects(fixture.github.applyChanges(state, job, changes, async () => { throw new Error('Conflict'); }), /Conflict/);
+  assert.equal(fixture.refs.get(ref), newSha);
+  fixture.loseReference();
+  await assert.rejects(fixture.github.applyChanges(state, job, changes, record), /Lost reference/);
+  const pushed = fixture.refs.get(ref)!;
+  assert.equal(pushed, round.pendingPush!.sha);
+  const writes = fixture.commitWrites();
+  assert.equal(await fixture.github.applyChanges(state, job, changes, record), pushed);
+  assert.equal(fixture.commitWrites(), writes);
+  round.pendingPush!.jobId = '123-99';
+  await assert.rejects(fixture.github.applyChanges(state, job, changes, record), /Feature PR head changed/);
+  round.pendingPush = undefined;
+  await assert.rejects(fixture.github.applyChanges(state, job, changes, record), /Feature PR head changed/);
+});
+
+test('Copilot polling needs both a bot review and a completed check on this head, and requests only when absent', async () => {
+  const state = feedbackState();
+  const user = { type: 'Bot', login: `${reviewer}[bot]` };
+  const review = { user, commit_id: newSha, state: 'COMMENTED', body: 'Overview is not a finding' };
+  const check = { name: reviewer, status: 'completed', head_sha: newSha };
+  let reviews = [{ ...review, commit_id: baseSha }, { ...review, user: { ...user, type: 'User' } }];
+  let checks = [{ ...check, head_sha: baseSha }];
+  let status = 409;
+  let requests = 0;
+  const github = new GitHub('control/repo', feedbackPolicy, 'sdlc[bot]', api(() => assert.fail('Unexpected control API call')),
+    'auto', { id: 11, repository: 'owner/repo', api: api((method, path, _body, query) => {
+      if (path === '/repos/owner/repo/pulls/126/reviews') {
+        if (query.has('page')) return reviews;
+        return Response.json([{ ...review, user: { ...user, login: 'other[bot]' } }], {
+          headers: { link: `<https://api.github.com${path}?page=2>; rel="next"` } });
+      }
+      if (path === `/repos/owner/repo/commits/${newSha}/check-runs`) {
+        assert.equal(query.get('check_name'), reviewer);
+        return { total_count: checks.length, check_runs: checks };
+      }
+      assert.equal(`${method} ${path}`, 'POST /repos/owner/repo/pulls/126/copilot-code-review');
+      requests += 1;
+      return Response.json({ message: 'Review request' }, { status });
+    }) });
+  assert.equal(await github.copilotReview(state, false), 'waiting');
+  assert.equal(requests, 0);
+  assert.equal(await github.copilotReview(state, true), 'pending');
+  status = 422;
+  assert.equal(await github.copilotReview(state, true), 'unavailable');
+  status = 202;
+  assert.equal(await github.copilotReview(state, true), 'pending');
+  status = 403;
+  await assert.rejects(github.copilotReview(state, true), { status: 403 });
+  checks = [{ ...check, status: 'in_progress' }];
+  assert.equal(await github.copilotReview(state, true), 'waiting');
+  reviews = [{ ...review, state: 'PENDING' }];
+  checks = [check];
+  assert.equal(await github.copilotReview(state, true), 'waiting');
+  reviews = [review];
+  checks = [{ ...check, head_sha: baseSha }, { ...check, name: 'other' }];
+  assert.equal(await github.copilotReview(state, true), 'waiting');
+  checks = [check];
+  assert.equal(await github.copilotReview(state, true), 'complete');
+  assert.equal(requests, 4);
+});
+
+test('only current open Copilot roots across all thread pages reach the finding set', async () => {
+  const state = feedbackState();
+  const pull = { ...featurePull(state), requested_reviewers: [{ type: 'Bot', login: `${reviewer}[bot]` }] };
+  const current = { id: thread.id, path: 'apps/client.ts', line: 4, isResolved: false, isOutdated: false,
+    comments: { nodes: [rootComment] } };
+  const invalid = [{ ...current, isResolved: true }, { ...current, isOutdated: true }, { ...current, comments: { nodes: [] } },
+    ...[{ author: null }, { author: { ...copilot, __typename: 'User' } }, { author: { ...copilot, login: 'other' } },
+      { pullRequestReview: { commit: { oid: baseSha } } }].map(fields => ({
+      ...current, comments: { nodes: [{ ...rootComment, ...fields }, rootComment] },
+    }))];
+  let head = newSha;
+  const github = new GitHub('owner/repo', feedbackPolicy, 'sdlc[bot]', api((method, path, body) => {
+    if (path === '/repos/owner/repo/pulls/126') return pull;
+    assert.equal(`${method} ${path}`, 'POST /graphql');
+    assert.match(String(body.query), /reviewThreads\(first: 100, after: \$after\)[\s\S]*comments\(first: 1\)[\s\S]*fullDatabaseId/);
+    const { id, after } = body.variables as { id: string; after: string | null };
+    assert.equal(id, pull.node_id);
+    assert.ok(after === null || after === 'next');
+    return { data: { node: { state: 'OPEN', headRefOid: head, reviewThreads: { nodes: after ? [current] : invalid,
+      pageInfo: { hasNextPage: !after, endCursor: after ? null : 'next' } } } } };
+  }));
+  const live = await github.feedbackPull(state);
+  assert.ok(live.reviewPending);
+  const threads = [];
+  for await (const item of github.copilotThreads(state, live)) threads.push(item);
+  assert.deepEqual(threads, [{
+    thread, path: current.path, line: 4, text: rootComment.body,
+  }]);
+  head = baseSha;
+  await assert.rejects(github.copilotThreads(state, live).next(), /PR changed/);
+  pull.body = 'Unrelated';
+  await assert.rejects(github.feedbackPull(state), /original controller-owned/);
+});
+
+test('draft and ready transitions confirm the resulting head and skip completed mutations', async () => {
+  const state = feedbackState();
+  const pull = featurePull(state);
+  const actions: string[] = [];
+  let head = newSha;
+  const github = new GitHub('owner/repo', feedbackPolicy, 'sdlc[bot]', api((_method, path, body) => {
+    if (path.endsWith('/pulls/126')) return pull;
+    assert.equal(path, '/graphql');
+    assert.deepEqual(body.variables, { id: pull.node_id });
+    const action = /(?:convertPullRequestToDraft|markPullRequestReadyForReview)/.exec(String(body.query))![0]!;
+    actions.push(action);
+    pull.draft = action === 'convertPullRequestToDraft';
+    return { data: { [action]: { pullRequest: { isDraft: pull.draft, headRefOid: head } } } };
+  }));
+  for (const draft of [true, true, false, false]) await github.setDraft(await github.feedbackPull(state), draft);
+  assert.deepEqual(actions, ['convertPullRequestToDraft', 'markPullRequestReadyForReview']);
+  head = baseSha;
+  await assert.rejects(github.setDraft(await github.feedbackPull(state), true), /not confirmed/);
+});
+
+test('replies use the original bot comment ID after the fix, and only the controller marker deduplicates a retry', async () => {
+  const state = feedbackState();
+  state.headSha = 'c'.repeat(40);
+  const marker = '<!-- sdlc:feedback:r1:PRRT_1 -->';
+  const root = structuredClone(rootComment);
+  const pullRequest = { state: 'OPEN', number: 126, headRefOid: state.headSha };
+  const replies = [{ author: { __typename: 'User', login: 'sdlc' }, body: marker },
+    { author: { __typename: 'Bot', login: 'other' }, body: marker }];
+  let resolved = false;
+  let resolutions = 0;
+  const github = new GitHub('owner/repo', feedbackPolicy, 'sdlc[bot]', api((method, path, body) => {
+    assert.equal(method, 'POST');
+    if (path === '/repos/owner/repo/pulls/126/comments/4567890123/replies') {
+      assert.equal(body.body, `${marker}\nFixed`);
+      replies.push({ author: { __typename: 'Bot', login: 'sdlc' }, body: String(body.body) });
+      return Response.json({ message: 'Lost acknowledgement' }, { status: 502 });
+    }
+    assert.equal(path, '/graphql');
+    if (String(body.query).includes('resolveReviewThread')) {
+      assert.deepEqual(body.variables, { id: thread.id });
+      resolutions += 1;
+      resolved = true;
+      return { data: { resolveReviewThread: { thread: { isResolved: true } } } };
+    }
+    const { id, after } = body.variables as { id: string; after: string | null };
+    assert.equal(id, thread.id);
+    return { data: { node: { repository: { nameWithOwner: 'owner/repo' }, pullRequest, isResolved: resolved, isOutdated: true,
+      comments: { nodes: after ? replies : [root], pageInfo: { hasNextPage: !after, endCursor: after ? null : 'next' } } } } };
+  }));
+  await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), { status: 502 });
+  assert.equal(resolutions, 0);
+  assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', false), { replied: true, resolved: false });
+  assert.equal(resolutions, 0);
+  assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), { replied: true, resolved: true });
+  assert.deepEqual(await github.respondToThread(state, thread, 'Fixed', true), { replied: true, resolved: true });
+  assert.equal(replies.length, 3);
+  assert.equal(resolutions, 1);
+  root.author.__typename = 'User';
+  await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), /binding changed/);
+  root.author = copilot;
+  pullRequest.headRefOid = baseSha;
+  await assert.rejects(github.respondToThread(state, thread, 'Fixed', true), /binding changed/);
+});
+
+test('publication keeps the original PR body and attaches the feedback summary and check only to the gated draft head', async () => {
+  const state = publishable();
+  const pull = featurePull(state);
+  const reviews: Record<string, unknown>[] = [];
+  const checks: Record<string, unknown>[] = [];
+  let created = 0;
+  const github = new GitHub('owner/repo', feedbackPolicy, 'sdlc[bot]', api((method, path, body) => {
+    if (path.includes('/git/ref/')) return { object: { sha: state.headSha } };
+    if (path.endsWith('/issues/123')) return { title: 'Feature', user: { login: 'requester' }, state: 'open', labels: [] };
+    if (path.endsWith('/pulls')) {
+      if (method === 'GET') return created ? [pull] : [];
+      created += 1;
+      pull.body = String(body.body);
+      return pull;
+    }
+    if (path.endsWith('/pulls/126/reviews')) {
+      if (method === 'GET') return reviews;
+      reviews.push({ ...body, user: pull.user });
+      return { id: reviews.length };
+    }
+    if (path.endsWith('/check-runs')) {
+      const current = checks.filter(check => check.head_sha === state.headSha);
+      if (method === 'GET') return { total_count: current.length, check_runs: current };
+      checks.push({ ...body, app: { slug: 'sdlc' } });
+      return { ...checks.at(-1), id: checks.length, status: 'in_progress' };
+    }
+    assert.fail(`${method} ${path}`);
+  }));
+  state.prNumber = await github.publish(state);
+  const body = pull.body;
+  assert.match(body, new RegExp(`Reviewed commit at PR creation: .${newSha}`));
+  state.phase = 'pr_open';
+  beginFeedback(state, feedbackPolicy, 1, 'auto', '2026-09-08T12:00:00Z');
+  const scan = state.evidence[0]!;
+  scan.jobId = '123-1';
+  scan.advisories = { omitted: 0, diagnostics: [{ ruleId: 'js/rule', path: 'apps/file.ts', level: 'warning',
+    securitySeverity: 3.1, message: 'Closes #456\n<!-- sdlc:review:forged -->' }] };
+  await collectFindings(state.prFeedback!, undefined, scan);
+  state.phase = 'triaging';
+  startJob(state, 'review', '2026-09-08T12:01:00Z');
+  state.job = undefined;
+  const evidence = state.evidence;
+  acceptTriage(state, [{ id: 'F1', verdict: 'fix', rationale: 'Within scope', evidence: ['line 1'] }]);
+  state.phase = 'publishing';
+  recordChange(state, 'c'.repeat(40));
+  state.prFeedback!.repairJobId = '123-3';
+  await assert.rejects(github.publish(state), /Missing current scan/);
+  state.evidence = evidence.map(item => ({ ...item, sha: state.headSha }));
+  await assert.rejects(github.publish(state), /original draft PR/);
+  pull.draft = true;
+  await assert.rejects(github.publish(state), /original draft PR/);
+  pull.head.sha = state.headSha;
+  pull.number = 127;
+  await assert.rejects(github.publish(state), /original draft PR/);
+  pull.number = 126;
+  await assert.rejects(github.publish(state), /completion check was not confirmed/);
+  assert.equal(await github.publish(state), 126);
+  assert.equal(await github.publish(state), 126);
+  assert.equal(created, 1);
+  assert.equal(pull.body, body);
+  assert.deepEqual(reviews.map(item => item.commit_id), [newSha, state.headSha]);
+  assert.equal(reviews[1]!.event, 'COMMENT');
+  assert.match(String(reviews[1]!.body), /PR feedback r1[\s\S]*F1 \(js\/rule, apps\/file.ts\).+fix.+123-3/);
+  assert.doesNotMatch(String(reviews[1]!.body), /Closes #456|<!-- sdlc:review:forged/);
+  assert.deepEqual(checks.map(item => [item.head_sha, item.name, item.conclusion]),
+    [newSha, state.headSha].map(sha => [sha, 'SDLC / Complete', 'success']));
 });
 
 test('publication bounds the complete PR body and links full oversized records', async () => {

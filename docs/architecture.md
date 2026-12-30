@@ -2,7 +2,7 @@
 
 This document describes the implemented process from an `agentic-SDLC` issue
 through baseline and dependency preflight, research, human plan approval, task execution, security, testing,
-independent review, and final PR publication. The controller makes lifecycle
+independent review, PR publication, and optional PR feedback. The controller makes lifecycle
 decisions deterministically; agents propose plans, code, and assessments.
 
 The scope is one control repository, Node.js/TypeScript, and sequential coding
@@ -17,6 +17,7 @@ branch protection, and the first live pilot.
 
 - [Application Architecture](#application-architecture): services and trust zones.
 - [Detailed Process Flow](#detailed-process-flow): the complete feature lifecycle.
+- [PR Feedback Rounds](#pr-feedback-rounds): collection, triage, repair, and thread replies.
 - [Approval Conversation](#approval-conversation): requester decisions and revisions.
 - [Worker Handoff](#worker-handoff): dispatch, artifacts, and result acceptance.
 - [Security and Testing](#security-and-testing): deterministic gate execution.
@@ -67,7 +68,7 @@ flowchart TD
         ArchArtifacts[("Actions result, evidence, and cost artifacts")]
         ArchBranch[("Versioned feature branch")]
         ArchTasks["Native sub-issues and dependencies"]
-        ArchPR["Final PR, advisory review, completion check"]
+        ArchPR["Feature PR, reviews, threads, and commit checks"]
         ArchMaintenance["Explicitly authorized draft maintenance PR"]
     end
     ArchIssue --> ArchEvents
@@ -94,7 +95,9 @@ flowchart TD
     ArchChecks -->|"Check results and supporting evidence"| ArchArtifacts
     ArchArtifacts -->|"Download and validate"| ArchController
     ArchController -->|"Publish accepted changes or approved integration"| ArchBranch
-    ArchController -->|"Only after all required gates"| ArchPR
+    ArchController -->|"Only publish a ready head after all required gates"| ArchPR
+    ArchPR -->|"Optional: poll Copilot review and check on the published head"| ArchController
+    ArchTargetCode -->|"Same optional feedback from the registered target"| ArchController
     ArchController -->|"Exact maintainer patch-hash command only"| ArchMaintenance
     ArchController -->|"Plans and progress"| ArchIssue
 ```
@@ -106,7 +109,7 @@ flowchart TD
 | Control | Node.js | 24.8+ | Run the controller and validators |
 | Source | TypeScript | Pinned | Model state and API contracts |
 | Agents | gh-aw and Copilot | gh-aw v0.88.7 | Compile and run role workers |
-| API | Octokit | Pinned | Access GitHub REST APIs |
+| API | Octokit | Pinned | Access GitHub REST and GraphQL APIs |
 | Contracts | Zod | Pinned | Validate state and worker reports |
 | Evidence | Actions artifacts | Managed | Transfer reports between runs |
 | Security | CodeQL, npm audit, Gitleaks | Pinned where applicable | Scan code |
@@ -124,7 +127,8 @@ automatically waive a gate.
   access. Only the controller receives the App token used for publishing.
 - **Keep state outside the conversation.** Versioned JSON is authoritative;
   comments are commands, proposed-plan displays, or progress projections.
-- **Publish the feature PR last.** Intermediate work lives on a feature branch.
+- **Publish only a gated feature.** Intermediate work lives on a feature branch.
+  Optional feedback repairs use the same PR as a draft until the new head passes.
   A separate baseline-maintenance draft requires an explicit maintainer command;
   neither PR is approved or merged by an agent.
 
@@ -196,7 +200,12 @@ flowchart TD
     ProcDecision["Amendment or maintenance proposal: see Recovery Flow"]
     ProcBlocked["blocked: human intervention required"]
     ProcPublish["publishing: enforce final publication conditions"]
-    ProcPR["pr_open: final PR, cost snapshot, review and check"]
+    ProcPR["pr_open: feature PR with a gated head and creation-time cost snapshot"]
+    ProcSettle["pr_open: wait for enabled feedback sources on this head"]
+    ProcTriage["triaging: read-only review of new findings"]
+    ProcDraft["Convert the original PR to draft before repair"]
+    ProcReady["Mark the same PR ready after the new review and completion check"]
+    ProcReply["Report verdicts, reply and optionally resolve fixed Copilot threads"]
     ProcHuman["Normal PR CI, configured rules, human review"]
     ProcMerged["merged: reconcile and close child tasks"]
     ProcCancelled["cancelled: PR closed without merge"]
@@ -213,7 +222,9 @@ flowchart TD
     ProcDecompose --> ProcGraph --> ProcLink
     ProcLink -->|"Ready tasks remain"| ProcSelect
     ProcLink -->|"All tasks retained complete"| ProcScan
-    ProcSelect --> ProcCode --> ProcApply --> ProcProgress
+    ProcSelect --> ProcCode --> ProcApply
+    ProcApply -->|"Task or execution step"| ProcProgress
+    ProcApply -->|"Repair without a task"| ProcScan
     ProcProgress -->|"More ready tasks or steps"| ProcSelect
     ProcProgress -->|"All tasks implemented"| ProcScan
     ProcProgress -->|"Remaining tasks await a decision"| ProcRepair
@@ -239,10 +250,17 @@ flowchart TD
     ProcRepair -->|"Permitted coding repair"| ProcSelect
     ProcRepair -->|"Eligible retry or continuation"| ProcContinue
     ProcRepair -->|"Task-local wait with unrelated ready work"| ProcSelect
-    ProcRepair -->|"Eligible approval or baseline conflict"| ProcDecision
+    ProcRepair -->|"Eligible approval or baseline conflict before PR creation"| ProcDecision
     ProcRepair -->|"No authorized recovery within budget"| ProcBlocked
     ProcPublish -->|"Missing prerequisites"| ProcBlocked
-    ProcPublish -->|"All prerequisites satisfied"| ProcPR --> ProcHuman
+    ProcPublish -->|"First publication after all gates pass"| ProcPR --> ProcHuman
+    ProcPR -->|"Once at publication if enabled, or authorized /sdlc address rN"| ProcSettle
+    ProcSettle -->|"Sources complete or deadline, no new findings"| ProcPR
+    ProcSettle -->|"Sources complete or deadline, new findings"| ProcTriage
+    ProcTriage -->|"No fixes"| ProcReply
+    ProcTriage -->|"Accepted fixes only"| ProcDraft --> ProcCode
+    ProcTriage -->|"Invalid or stale result"| ProcBlocked
+    ProcPublish -->|"Feedback repair: all gates pass on the new head"| ProcReady --> ProcReply --> ProcPR
     ProcHuman -->|"Human merges"| ProcMerged
     ProcHuman -->|"Closed without merging"| ProcCancelled
 ```
@@ -276,6 +294,59 @@ Important details behind the diagram:
    wait for authority; a task-local wait can leave unrelated ready tasks running.
 8. Pending cost reconciliation is independent of these phases. It may continue
    after cancellation or merge but never authorizes a worker result or new work.
+
+## PR Feedback Rounds
+
+Without `prFeedback` in the trusted policy, `pr_open` only monitors the PR
+and pending costs. With the [optional policy](operations.md#pr-feedback-rounds),
+the controller can register round 1 in the same state write as initial
+publication. A poll of an existing PR cannot grant that authority. Every
+other round needs the requester's or a writer's exact `/sdlc address rN` on
+the parent issue. The controller checks the next number, the round limit,
+the original PR and its head, and that no round or job is active. It does not
+read commands from PR comments.
+
+1. **Wait on the published head (H1).** The controller polls selected sources.
+   Copilot needs both a bot review of H1 and a completed
+   `copilot-pull-request-reviewer` check on H1. The controller requests a
+   review if none exists or is pending. Pipeline CodeQL uses the accepted
+   scan's advisory receipt for H1, even when the list is empty. At the
+   deadline, only complete sources contribute. Status names missing sources.
+2. **Collect without inference.** Paginate GraphQL `reviewThreads`. Keep only
+   unresolved, current threads whose first comment is by a `Bot` named
+   `copilot-pull-request-reviewer` and whose original review commit is H1.
+   Ignore overview text. Fingerprint the source, path, line, rule ID if
+   present, and whitespace-normalized text. Identical threads share a verdict
+   but retain their own reply targets. Count earlier fingerprints by round
+   instead of sending them again. No new findings ends the round without a job.
+3. **Triage.** Register a taskless `review` job with purpose `pr_feedback`
+   and persona `sdlc-review`. The worker supplies the findings as JSON in
+   `.sdlc-context.json`. The collector binds the finding hash to the report.
+   Require a read-only pass and exactly one verdict per ID, with a rationale
+   of 1 to 1,000 characters and 1 to 4 evidence items. A `duplicate` must
+   name another non-duplicate ID. A `fix` cannot target a protected path or
+   immutable test. Triage never supplies the publication review.
+4. **Repair only accepted fixes.** With no `fix`, report the verdicts on the
+   issue and proceed to replies without a push. Otherwise clear old evidence,
+   convert the original PR to draft and run `code` without a task. Coding
+   and the final reviewer receive only the `fix` findings and rationales.
+   After a change, select the first missing current-head gate until all six
+   pass. Publish the verdict summary in the new advisory review. Confirm
+   `SDLC / Complete` on the new head (H2) before marking the PR ready.
+5. **Reply once.** Recheck the PR, original bot comment and review commit.
+   A repair can make a thread outdated; this does not change its identity.
+   Skip resolved threads. Look for a controller-authored
+   `<!-- sdlc:feedback:r<N>:<thread-id> -->` marker before posting. Persist
+   reply and resolution receipts. If enabled, resolve a fixed Copilot thread
+   or a duplicate of a fixed and resolved Copilot finding. Leave `decline`
+   and `out_of_scope` open. Record fingerprints and return to idle `pr_open`.
+   A new review on H2 cannot trigger a round.
+
+The controller checks disposition during reconciliation. Closure or merge
+cancels active work. An outside push stops the round and discards its findings.
+An invalid result, changed request, or changed trusted paths block work without
+thread replies. Strict branch checks still govern an out-of-date base; the
+controller does not rebase, approve, or merge.
 
 ## Approval Conversation
 
@@ -342,7 +413,7 @@ sequenceDiagram
       ApControl->>ApIssue: Reject command without starting implementation
         end
     end
-    opt Scoped amendment of an already approved plan
+    opt Scoped amendment of an approved plan before PR publication
     ApControl->>ApState: Retain source and tasks and snapshot new scope and baseline
     ApControl-)ApWorker: Propose exact amendment from approved plan and revision history without approving it
     ApWorker-->>ApControl: Versioned plan and structured permissions
@@ -373,7 +444,7 @@ sequenceDiagram
 ```
 
 Only new, unedited human comments with standalone recognized commands are
-processed, once per comment ID. The requester may approve or revise after
+processed, once per comment ID. Before publication the requester may approve or revise after
 trusted intake, even if they are not a repository writer. Writers may also
 approve. Among processed commands, those from other human authors receive an
 explicit rejection without authorizing a lifecycle change. Authorized authors
@@ -399,6 +470,8 @@ approval, use `/sdlc revise` after a baseline repair; `/sdlc amend` is rejected.
 Movement outside protected paths is adopted between jobs instead of blocking,
 without updating the baseline or rebasing the feature. `/sdlc retry` does not
 authorize changed scope. A default-branch rename requires a full revision.
+These plan commands are unavailable after PR publication. Use a separate
+issue for new scope.
 
 ## Worker Handoff
 
@@ -454,6 +527,9 @@ sequenceDiagram
   HwWorker->>HwWorker: Validate and migrate state in memory only
   HwWorker->>HwWorker: Check registered inputs and runnable state
   HwWorker->>HwWorker: Derive capabilities: immutable baseline tests, coverage gate, and any current baseline numbers
+    opt PR feedback
+    HwWorker->>HwWorker: Supply findings only to triage and accepted fixes only to coding and final review
+    end
     opt Matching incomplete draft
     HwWorker->>HwWorker: Restore only matching source, plan, workflow, task, step and execution hash
     end
@@ -502,12 +578,15 @@ sequenceDiagram
     alt Workflow permits result acceptance
     HwControl->>HwArtifacts: Download exactly one eligible result artifact
     HwArtifacts-->>HwControl: Untrusted result JSON
-    HwControl->>HwControl: Check schema, current job, plan, source, and policy
+    HwControl->>HwControl: Check schema, current job, plan, source, policy, and any feedback binding
         alt Exact unused decision option is authorized by the current approved plan
         HwControl->>HwState: Persist rationale and evidence with registered job and plan identity
         HwControl->>HwState: Clear old gate evidence and resume the same stage
         HwControl->>HwIssue: Publish the auditable decision and evidence
         else Accepted pass result
+          opt PR feedback triage
+        HwControl->>HwState: Record one verdict per finding, not publication evidence
+          end
           opt Explicitly approved integration stage
         HwControl->>HwControl: Independently recompute the approved integration tree
         HwControl->>HwBranch: Publish only the matching tree without force
@@ -518,6 +597,10 @@ sequenceDiagram
         Note over HwControl,HwBranch: Maintenance pass does not publish feature changes or satisfy a gate
           end
             opt Coding, testing, or documentation stage proposes text changes
+              opt Feedback repair on an existing PR
+        HwControl->>HwState: Persist the job and exact proposed commit before the ref update
+        HwControl->>HwControl: Confirm the original open draft and registered input head
+              end
         HwControl->>HwBranch: Validate tree and publish without force
         HwBranch-->>HwControl: Accepted commit SHA
         HwControl->>HwControl: Invalidate older evidence
@@ -526,11 +609,13 @@ sequenceDiagram
         HwControl->>HwState: Record stage result and next phase, retaining unresolved costs
         else Structured non-passing result
         HwControl->>HwState: Validate blocker authority and record bounded recovery
-        else Legacy non-passing result or invalid output
+        else Rejected PR feedback result
+        HwControl->>HwState: Block without accepting changes or replying to threads
+        else Legacy non-passing result or other invalid output
         HwControl->>HwState: Preserve legacy repair or block or count a failure
         end
     else Failed worker workflow
-      opt Eligible coding, Security, Testing, Documentation or Review stage
+      opt Eligible coding, Security, Testing, Documentation or publication Review stage
     HwControl->>HwArtifacts: Read optional current-job incomplete checkpoint
     HwControl->>HwControl: Check binding, path authority and continuation budget
       end
@@ -631,7 +716,7 @@ flowchart TD
     GateDependencies --> GateCodeQL --> GateSarif
     GateDependencies --> GateAudit -->|"Audit succeeds"| GateSecrets
     GateDependencies -->|"Integrity or download failure"| GateResult
-    GateSarif -->|"Conclusion and any bounded diagnostics"| GateResult
+    GateSarif -->|"Conclusion, failure diagnostics or optional passing advisory receipt"| GateResult
     GateSecrets -->|"Conclusion and any redacted credential locations"| GateResult
     GateAudit -->|"Audit fails with any advisory diagnostics; secret step is skipped"| GateResult
     GateStage -->|"Baseline preflight only"| GateMeasure
@@ -699,6 +784,14 @@ diagnostics fall back to the failed job names and run link; they cannot turn a
 failed check into a pass. The full SARIF remains in the `sdlc-codeql` artifact.
 Registered job, approved plan, trusted revision, and source-commit checks remain
 unchanged.
+
+When `pipeline_codeql` is enabled, the validator also collects bounded
+non-blocking SARIF results across all files: rule, path, line if known, level,
+security severity and message. It still checks all results for blockers,
+including those after the collection limit. Only a passing scan can supply
+advisories. The controller stores them with the scan job, run, and commit,
+not by fetching an expiring artifact during feedback. An absent receipt
+is not an empty list. No verdict removes a scan result or waives a gate.
 
 The dependency audit and the secret scan write the same `diagnostics` and
 `blocker` outputs. Neither scanner runs source code. An audit finding becomes a
@@ -998,8 +1091,12 @@ flowchart TD
     RecoveryMaintenancePR["Writer hash command publishes a draft repair PR"]
     RecoveryPreflight["preflighting: baseline before research"]
 
-    RecoveryActive -->|"Pause or cancel request"| RecoveryInvalidate
+    RecoveryActive -->|"Permitted pause or cancel request outside pr_open"| RecoveryInvalidate
     RecoveryActive -->|"Issue closed or intake label removed"| RecoveryInvalidate
+    RecoveryActive -->|"PR merged or closed during feedback"| RecoveryInvalidate
+    RecoveryActive -->|"Outside push during feedback"| RecoveryInvalidate
+    RecoveryInvalidate -->|"Merged PR"| RecoveryMerged["merged: close child tasks"]
+    RecoveryInvalidate -->|"Outside push: discard findings"| RecoveryPR["pr_open: leave review to humans"]
     RecoveryInvalidate -->|"Pause"| RecoveryPaused
     RecoveryInvalidate -->|"Cancel"| RecoveryCancelled
     RecoveryInvalidate -->|"Replan needed"| RecoveryBlocked
@@ -1011,7 +1108,8 @@ flowchart TD
     RecoveryAccounting -->|"Deadline or permanent retrieval error"| RecoveryPartial
     RecoveryAccounting -->|"Unavailable within collection window"| RecoveryAccounting
     RecoveryPaused -->|"Writer resumes"| RecoveryRetry
-    RecoveryActive -->|"Invalid result or failed worker without usable draft"| RecoveryFailure
+    RecoveryActive -->|"Invalid feedback result"| RecoveryInvalidate
+    RecoveryActive -->|"Other invalid result or failed worker without usable draft"| RecoveryFailure
     RecoveryActive -->|"Bound valid incomplete checkpoint"| RecoveryContinue
     RecoveryActive -->|"Cost receipt rejected or retrieval deadline exceeded"| RecoveryFailure
     RecoveryFailure -->|"Failure budget remains"| RecoveryRetry
@@ -1030,8 +1128,9 @@ flowchart TD
     RecoveryFindings -->|"Repository-wide capability prerequisite"| RecoveryPrerequisite
     RecoveryPrerequisite -->|"No unrelated ready work"| RecoveryBlocked
     RecoveryReadyTask --> RecoveryActive
-    RecoveryFindings -->|"Approval conflict or ungranted decision after ready work finishes"| RecoveryAmend
-    RecoveryFindings -->|"Verified immutable baseline defect"| RecoveryMaintain
+    RecoveryFindings -->|"Before PR: approval conflict or ungranted decision after ready work finishes"| RecoveryAmend
+    RecoveryFindings -->|"Before PR: verified immutable baseline defect"| RecoveryMaintain
+    RecoveryFindings -->|"Feedback requires new scope or baseline changes"| RecoveryBlocked
     RecoveryFindings -->|"Unsafe output or exhausted budget"| RecoveryBlocked
     RecoveryFindings -->|"Decision needed but no eligible automatic proposal"| RecoveryBlocked
     RecoveryMaintain -->|"Proposal ready but not applied"| RecoveryBlocked
@@ -1046,11 +1145,12 @@ flowchart TD
     RecoveryCode --> RecoveryActive
     RecoveryActive -->|"Legacy blocked report or total job limit"| RecoveryBlocked
     RecoveryActive -->|"Issue, base branch, or protected paths changed"| RecoveryInvalidate
-    RecoveryBlocked -->|"Eligible legacy or infrastructure retry only"| RecoveryRetry
-    RecoveryBlocked -->|"Scoped amendment command with an approved plan"| RecoveryAmend
-    RecoveryBlocked -->|"Authorized revision command"| RecoveryRevise
-    RecoveryPaused -->|"Authorized revision command"| RecoveryRevise
-    RecoveryActive -->|"Authorized revision command"| RecoveryRevise
+    RecoveryBlocked -->|"Eligible legacy or infrastructure retry"| RecoveryRetry
+    RecoveryBlocked -->|"Writer retries eligible exhausted feedback gate repair"| RecoveryCode
+    RecoveryBlocked -->|"Before PR: scoped amendment command with an approved plan"| RecoveryAmend
+    RecoveryBlocked -->|"Before PR: authorized revision command"| RecoveryRevise
+    RecoveryPaused -->|"Before PR: authorized revision command"| RecoveryRevise
+    RecoveryActive -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryRevise --> RecoveryPreflight -->|"Pass"| RecoveryResearch --> RecoveryActive
 ```
 
@@ -1146,10 +1246,11 @@ flowchart TD
   amendment. Before approval, or when starting over is intended, use full revision.
   A failed dependency audit uses this route, because the policy protects
   lockfiles.
-- **Manual controls:** requester or writer may pause, revise, or cancel.
+- **Manual controls:** before PR publication a requester or writer may pause, revise, or cancel.
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
-  budgets, and rejects unresolved structured decisions or exhausted recoveries.
+  budgets, and rejects unresolved structured decisions or exhausted recoveries
+  except for the specific feedback gate repair below.
   Pause rejects a blocked or paused lifecycle. A blocked lifecycle has no
   active work, and a pause of it would let resume restart the stored stage
   without the retry checks. The rejection lists the commands that the state
@@ -1159,7 +1260,8 @@ flowchart TD
   Late costs can be collected; late results cannot authorize their own acceptance.
 - **Partial publication:** if a commit was written before interruption, recovery
   verifies its parent, proposal digest, and complete expected file tree. A
-  matching commit message alone is insufficient.
+  matching commit message alone is insufficient. Feedback also requires the
+  exact proposed commit SHA and job ID persisted before the branch write.
 - **State races:** updates include the prior state-file SHA. Conflicting writes
   fail instead of silently overwriting another checkpoint. A future controller
   run reloads state; GitHub API calls and state writes are not one transaction.
@@ -1176,10 +1278,15 @@ still requires a live authorized label event. Manual dispatch can reconcile one
 issue or all known lifecycles. Turning `SDLC_ENABLED` off prevents new starts and transitions, but
 already-running jobs must also be cancelled for an immediate emergency stop.
 
-Once `pr_open` is reached, normal PR review owns further interaction. The
-controller observes merge or closure; it does not autonomously respond to PR
-review comments or rerun the lifecycle for subsequent PR pushes. Pending cost
-collection and the issue's cost status can still progress, including after merge.
+In `pr_open`, the only possible command is `/sdlc address rN` for an eligible
+[feedback round](#pr-feedback-rounds). A round resumes from its stored status
+after interruption. The first feedback repair uses a round, not `maxRepairs`.
+Further gate repairs use the existing repair budget. If that budget runs out,
+the PR stays a draft without a completion check on the new head. A writer can
+use `/sdlc retry` to resume the eligible repair at `coding`, without resetting
+the budgets. Feedback cannot start an amendment, revision, or baseline repair.
+Human review still governs the PR. Pending cost collection and the issue's
+cost status can progress even after merge.
 
 ## Component Relationships
 
@@ -1202,6 +1309,7 @@ flowchart LR
     end
     subgraph ComponentRules["Domain and validation rules"]
         ComponentDomain["domain.ts"]
+        ComponentFeedback["feedback.ts"]
         ComponentLifecycle["lifecycle.ts"]
         ComponentContracts["contracts.ts"]
         ComponentChanges["changes.ts"]
@@ -1225,6 +1333,11 @@ flowchart LR
     ComponentReceipts -->|"Cursor, target API, and control revision"| ComponentGitHub
     ComponentGitHub -->|"Target state paths, run titles, and exposure rank"| ComponentTargets
     ComponentController -->|"Commands and plan approval"| ComponentDomain
+    ComponentController -->|"Authorize rounds, collect findings, validate triage and render replies"| ComponentFeedback
+    ComponentFeedback -->|"Validate finding data"| ComponentContracts
+    ComponentFeedback -->|"Enforce path policy on fix verdicts"| ComponentChanges
+    ComponentFeedback -->|"Check approval"| ComponentLifecycle
+    ComponentFeedback -->|"Fingerprint findings"| ComponentDomain
     ComponentController -->|"Jobs, cost observations, revision adoption, and publication prerequisites"| ComponentLifecycle
     ComponentController -->|"Platform operations"| ComponentGitHub
     ComponentController -->|"Validate results"| ComponentContracts
@@ -1235,6 +1348,8 @@ flowchart LR
     ComponentGitHub -->|"Validate writes and compare trusted paths"| ComponentChanges
     ComponentGitHub -->|"Recheck approved integration authority"| ComponentRecovery
     ComponentGitHub -->|"Enforce dependency pins before publication"| ComponentDependencies
+    ComponentGitHub -->|"Render feedback summary for the new head"| ComponentFeedback
+    ComponentWorker -->|"Select only accepted fixes"| ComponentFeedback
     ComponentWorker -->|"Read registered lifecycle"| ComponentGitHub
     ComponentWorker -->|"Check approval integrity and read current baseline coverage"| ComponentLifecycle
     ComponentWorker -->|"Validate runtime policy, job inputs and reports"| ComponentContracts
@@ -1259,6 +1374,7 @@ flowchart LR
 | [Installation](../src/installation.ts) | Control | Credentials | Mint per-target tokens with exact permissions |
 | [Controller](../src/controller.ts) | Control | Orchestrator | Reconcile stages and pending costs |
 | [Domain](../src/domain.ts) | Domain | Rules | Parse commands and hash plans |
+| [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
 | [Lifecycle](../src/lifecycle.ts) | Domain | Ledger | Jobs, tasks, evidence, cost observations |
 | [Contracts](../src/contracts.ts) | Validation | Schemas | Parse untrusted data |
 | [Changes](../src/changes.ts) | Validation | Policy | Restrict paths and sizes |
@@ -1290,8 +1406,9 @@ flowchart LR
 | Pending cost | Original job identity, fixed expiry, and optional observed measurements; not execution authority |
 | Usage history | Settled job/persona attribution, observed model/token metadata, and any recorded accepted-result commit; not gate evidence |
 | Baseline coverage | Line and branch percentages of a measured baseline, bound to its base and trusted revision; agent context, not gate evidence |
-| Evidence | Accepted stage summary and run reference for one commit |
-| Feature PR | Published integrated feature, awaiting normal human review |
+| Evidence | Accepted stage summary and run reference for one commit, with optional scan advisories |
+| Feature PR | Original controller-owned PR, reused for gated repairs and human review |
+| PR feedback | Latest round, authorization, source head, findings, verdicts, job IDs, push and reply receipts, and prior fingerprints |
 
 State is stored as `issues/<number>.json` on the protected `sdlc-state` branch.
 A lifecycle for a registered foreign target is stored as
@@ -1359,6 +1476,15 @@ revision decisions; it grants nothing, and approval still binds the plan hash.
 A later revision appends to it. Version-1 records cannot carry it, records
 without it load unchanged, and older strict readers reject it.
 
+Optional `prFeedback` records the round number, automatic or issue-comment
+authorization, start time, and status (`waiting`, `triaging`, `repairing`,
+`replying`, or `done`). It retains the latest round's data and at most 300
+fingerprints across rounds. Version 1 rejects `prFeedback`. Existing records
+without it load unchanged. Migration does not grant a round or reconstruct
+scan advisories. Older strict readers do not understand the new field,
+`triaging` phase, `pr_feedback` purpose, finding hash, or scan advisory data.
+Deploy and roll back with compatible controller and worker readers.
+
 Recovery blockers can use the diagnostic tools `audit` and `secrets`, for a
 failed dependency audit and a secret finding. Older strict readers reject a
 stored recovery with either value, so rollback must retain them.
@@ -1393,7 +1519,10 @@ Deploy only after older controller and worker runs are idle, following
 | `plan.hash` | Immutable plan content and version fingerprint |
 | `plan.policy` | Hashed requirements, dependency pins, bounded repair flexibility and optional exact conflict resolutions |
 | `job.inputSha` | Source commit supplied to a particular worker |
-| `job.executionHash` and `job.stepId` | Bind an exact task breakdown and optional registered split step |
+| `job.executionHash` and `job.stepId` | Bind the execution breakdown and optional split step; during feedback also bind the round, original head, finding hash, and verdicts |
+| `job.findingsHash` | Bind the read-only triage result to the exact collected findings |
+| `prFeedback.headSha` and `prFeedback.repairedSha` | Keep the original review commit separate from the new gated commit |
+| `prFeedback.pendingPush` | Exact job and commit allowed to recover an interrupted draft branch update |
 | `job.probeSha` | Separate immutable baseline used by a registered preflight scan |
 | `baselineCoverage` | Agent-context coverage of the probed baseline, bound to that `baseSha` and to the trusted `controlSha`; never gate evidence |
 | `job.runId` | Accepted GitHub run for the registered job |
@@ -1418,7 +1547,8 @@ differs. Approval adopts the head on the same condition. Each adoption also
 moves the trusted revision of `baselineCoverage`, because the harness that
 measured it did not change. A protected-path difference means the trusted
 harness itself moved, so
-the lifecycle stops for a full revision or a maintainer-requested scoped amendment.
+the lifecycle stops for a full revision or a maintainer-requested scoped amendment
+before PR publication. During feedback, it stops without changing the published plan.
 Anything the comparison cannot judge cleanly, such as a revert, a force push, or
 a diff at the API's file cap, is treated as a protected-path change.
 
@@ -1453,7 +1583,7 @@ feature's baseline. The persisted job links these inputs to the plan and task.
 
 ### Publication Preconditions
 
-Before creating the final PR, the controller requires:
+Before publishing either the original PR or a feedback repair, the controller requires:
 
 1. An intact plan whose hash matches the recorded human approval.
 2. Phase `publishing`, no active job, and at least one task.
@@ -1462,12 +1592,16 @@ Before creating the final PR, the controller requires:
    exact candidate head SHA.
 5. No unresolved recovery, amendment, preflight or dependency-only repair.
 6. The working branch still pointing to that reviewed commit.
+7. For feedback, the original open draft PR, a bound triage and repair job,
+   at least one `fix`, a new head, and no pending push.
 
 Publication creates or reuses the feature PR, posts the reviewer's report as an
 advisory `COMMENT`, and publishes `SDLC / Complete` on the reviewed SHA. The App
 does not approve or merge the PR. Configured branch rules, normal CI, and human
 review govern merging. Selecting the App as the required check's expected
 source is an installation step, not something these workflows configure.
+Feedback publication reuses the PR and its creation-time body. The advisory
+review marker and completion check identify the new commit, not the branch.
 
 ### Cost Accounting
 
@@ -1622,7 +1756,10 @@ a gate; being near the cap alone must not invalidate a completed review.
 | Control | Current value |
 | --- | --- |
 | Tasks per plan | 6 |
-| Automatic repair rounds | 2 |
+| Automatic gate repairs | 2 |
+| Optional PR feedback | 1 to 10 rounds by policy; at most one automatic round at PR creation |
+| Findings per round | 30 entries including separate thread references, within 24,000 serialized characters |
+| Feedback source wait | 60 minutes by default, configurable from 1 to 1,440 minutes |
 | Dispatch attempts per job | 2 |
 | Consecutive infrastructure failures before blocking | 2 |
 | Total registered jobs per lifecycle | 40 |
@@ -1787,6 +1924,11 @@ sequenceDiagram
     end
   TeControl->>TeArtifacts: Authenticate the run and accept the result
   TeControl->>TeTarget: Publish accepted commits, final PR, and check with the per-target token
+    opt Authorized target feedback round
+    TeControl->>TeTarget: Read the target PR and any selected review threads
+    TeControl->>TeControl: Use registered workers here for triage and any repair and gates
+    TeControl->>TeTarget: Use the same PR for draft changes, gated publication, and thread replies
+    end
 ```
 
 The source job installs this repository's dependencies with lifecycle scripts
@@ -1837,6 +1979,15 @@ outputs directly. It writes only the test report and the raw coverage data that
 the job reads. The result job reads the job's outputs only as untrusted check
 data. The optional `coverage` job also has neither credential, runs only
 baseline code, and uses the same sandbox.
+
+PR feedback adds no App permissions. The controller uses the existing Pull
+requests and Checks access in the PR repository. Neither review text nor SARIF
+messages are instructions. The worker excludes the round and scan advisories
+from general context. Only the registered triage job gets the finding set.
+Its verdicts grant no path access, scope changes, or scanner exceptions.
+The controller never dismisses alerts or processes human review threads.
+Automatic resolution can satisfy a thread-resolution rule without a human;
+keep human approval after the last push as a separate requirement.
 
 Before the agent starts, the agent job installs the dependencies of `source/`
 with `npm ci --ignore-scripts`. The step runs on the runner, outside the agent
@@ -1889,7 +2040,7 @@ limits where data can go, not whether data leaves: GitHub and the registry
 accept writes with a credential that untrusted content supplies.
 
 Anyone who can read this repository can read target content mirrored here,
-including issue text, plans, logs, bundles, and other artifacts. The controller
+including issue text, plans, collected feedback, logs, bundles, and other artifacts. The controller
 refuses a target whose identity drifted or that is less visible than this
 repository, and GitHub lets a target call the receipt workflow only when the
 target is no more visible, so the two visibilities must match. Visibility does

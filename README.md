@@ -35,9 +35,18 @@ flowchart TD
   validation --> documentation[Documentation agent]
   documentation -->|Docs changed| scans
   documentation -->|No changes| review[Independent review agent]
-  review --> publication[Final PR and advisory review]
-  publication --> human[Human review and merge]
-  scans -->|Findings| recovery[Classify and bound recovery]
+  review --> publication[Publish the gated head, advisory review, and completion check]
+  publication -->|First publication| pr[Open feature PR]
+  pr --> human[Human review and merge]
+  pr -->|"Optional: once at creation or by explicit round command"| wait[Wait for enabled Copilot and CodeQL sources]
+  wait -->|No new findings| pr
+  wait -->|New findings| triage[Read-only feedback triage]
+  triage -->|No fixes| replies[Report verdicts and reply to Copilot threads]
+  triage -->|Accepted fixes| draft[Convert the same PR to draft]
+  draft --> coding
+  publication -->|Gated repair on the same PR| ready[Mark ready for review]
+  ready --> replies --> pr
+  scans -->|Blocking findings| recovery[Classify and bound recovery]
   security -->|Findings| recovery
   testing -->|Findings| recovery
   validation -->|Failures| recovery
@@ -48,13 +57,13 @@ flowchart TD
   preflight -->|"Secret finding or other prerequisite"| blocked
   recovery -->|"Permitted coding repair"| coding
   recovery -->|"Permitted retry or continuation"| continuation[Resume the registered stage]
-  recovery -->|"Eligible approval conflict with an approved plan"| amendment[Propose scoped amendment]
+  recovery -->|"Eligible approval conflict before PR publication"| amendment[Propose scoped amendment]
   recovery -->|"No authorized recovery or budget exhausted"| blocked[Wait for a human decision]
   amendment --> decision{Explicit human approval}
   decision -->|Approved| integrate[Integrate retained work and invalidate old evidence]
   decision -->|Rejected| blocked
   integrate --> tasks
-  recovery -->|Baseline defect| maintenance
+  recovery -->|Baseline defect before PR publication| maintenance
   maintenance --> maintainer[Explicit draft publication and human review]
   maintainer -->|"Merged, approved plan: request amendment"| amendment
   maintainer -->|"Merged, no approval or restart intended: request revision"| preflight
@@ -159,13 +168,37 @@ planning stops execution until the request is replanned.
 | `/sdlc approve-amendment vN` | Requester or writer; writer when specified | Approve the exact amendment and integration |
 | `/sdlc reject-amendment vN` | Same required authority | Reject without discarding source |
 | `/sdlc propose-maintenance JOB HASH` | Repository writer | Explicitly publish the exact baseline repair as a draft PR |
+| `/sdlc address rN` | Requester or writer | Start the next enabled feedback round on the open feature PR |
 | `/sdlc pause` | Requester or writer | Invalidate active work and pause; rejected for a blocked or paused lifecycle |
 | `/sdlc resume` | Repository writer | Resume with a new job |
-| `/sdlc retry` | Repository writer | Retry eligible legacy or infrastructure blocks; cannot override a structured decision |
+| `/sdlc retry` | Repository writer | Retry an eligible block, including an exhausted PR feedback gate repair; cannot override a decision |
 | `/sdlc cancel` | Requester or writer | Stop the lifecycle permanently |
 
-Closing the issue or removing the intake label also cancels execution. Once the
-feature PR exists, use normal PR review; issue commands no longer restart it.
+Closing the issue or removing the intake label also cancels execution.
+In `pr_open`, the only possible command is `/sdlc address rN`. Use normal PR
+review for human feedback. Open a separate issue for work outside the approved
+plan. Neither `/sdlc amend` nor `/sdlc revise` can change the published plan.
+
+## PR Feedback Rounds
+
+Feedback is **off by default**. The optional
+[`prFeedback` policy](docs/operations.md#pr-feedback-rounds) selects Copilot
+review threads, non-blocking pipeline CodeQL findings, or both. With
+`autoRound: true`, the controller starts one round at initial PR publication.
+It waits for the selected sources on that commit, normally up to 60 minutes.
+No new findings means no jobs. Otherwise `triaging` uses a read-only `review`
+job to check each finding against the approved plan.
+
+Only `fix` findings go to `coding`. The controller makes the same PR a draft
+before any repair push. It runs all six gates again and publishes the advisory
+review and `SDLC / Complete` on the new head before marking the PR ready.
+It then replies to the collected Copilot threads and can resolve fixed ones.
+The PR body remains a snapshot at creation. A human must still review and merge.
+
+A later review or push never starts another round. In `pr_open`, use the exact
+command in the parent issue's `Controls:` line, for example `/sdlc address r2`.
+With `autoRound: false`, start with `/sdlc address r1`. Use a new, unedited
+comment on the issue, not the PR.
 
 ## Recovery
 
@@ -248,6 +281,7 @@ compiler upgrades require deliberate review and validation.
 | Component | Responsibility |
 | --- | --- |
 | [Controller](src/controller.ts) | Approval commands, state transitions, cost reconciliation, retries, publication gates |
+| [PR feedback](src/feedback.ts) | Round limits, finding collection, triage validation, repair input and replies |
 | [Lifecycle model](src/lifecycle.ts) | Approved-plan integrity, commit-bound evidence, pending cost records |
 | [Recovery](src/recovery.ts) | Blocker routing, amendments, permission-bound task splitting and retained work |
 | [Dependencies](src/dependencies.ts) | Pinned artifact preflight, alternatives, integrity and patch provenance |
@@ -416,6 +450,10 @@ issue when the PR merges.
  of an identical check input), and
  forty total jobs per lifecycle by default. Manual retry does not reset the
  total job budget.
+- Optional PR feedback has a separate `maxRounds` limit. A repair typically
+  needs eight of those forty jobs. Only further repairs requested by the gates
+  use `maxRepairs`. Each round accepts at most 30 findings within 24,000
+  serialized characters.
 - Each agent execution has a 30-minute timeout. The per-inference-job AI credit
  cap is `SDLC_AIC_CREDIT_LIMIT` (default `250`), applied separately to agent and
  threat-detection jobs, not to their combined usage. Actions minutes are

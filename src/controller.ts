@@ -1,11 +1,13 @@
 import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
-import { reportSchema, type Change, type Cost, type Intake, type Policy, type Report } from './contracts.ts';
+import { reportSchema, type Change, type Cost, type FeedbackThread, type Intake, type Policy, type Recovery, type Report } from './contracts.ts';
 import { validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
+import { acceptTriage, beginFeedback, collectFindings, feedbackRefusal, feedbackReply, feedbackStatus, feedbackSummary,
+  validateTriage, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { activateVendorRepair, beginAmendment, decideAmendment, describeAmendment, describeRetention, enterPreflight, previousPlanVersion,
   recordRevision, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, validateMaintenance, validateRequirementCoverage } from './recovery.ts';
 import {
-  acceptDelegatedDecision, adoptControlRevision, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
+  acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
   nextPublicationPhase, nextTask, observeCost, recordChange,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost, type Stage,
   type TargetRef, type Task,
@@ -54,9 +56,14 @@ export interface Platform {
   cancelRun(runId: number): Promise<void>;
   report(run: Run, job: Job): Promise<Report>;
   cost(run: Run, job: JobIdentity): Promise<Cost & { runnerMs: number }>;
-  applyChanges(state: Lifecycle, job: Job, changes: Change[]): Promise<string>;
+  applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>): Promise<string>;
   publish(state: Lifecycle): Promise<number>;
   pullRequest(number: number): Promise<'open' | 'closed' | 'merged'>;
+  feedbackPull(state: Lifecycle): Promise<FeaturePull>;
+  copilotReview(state: Lifecycle, request: boolean): Promise<'complete' | 'waiting' | 'pending' | 'unavailable'>;
+  copilotThreads(state: Lifecycle, pull: FeaturePull): AsyncIterable<CopilotThread>;
+  setDraft(pull: FeaturePull, draft: boolean): Promise<void>;
+  respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean): Promise<{ replied: boolean; resolved: boolean }>;
   closeTasks(state: Lifecycle): Promise<void>;
   retireTasks(numbers: number[]): Promise<void>;
 }
@@ -66,7 +73,7 @@ const stages: Partial<Record<Phase, Stage>> = {
   security: 'security', testing: 'test', validating: 'validate', documenting: 'document', reviewing: 'review',
   amending: 'research', integrating: 'integrate',
   preflighting: 'scan',
-  maintaining: 'maintain',
+  maintaining: 'maintain', triaging: 'review',
 };
 const terminalPhases: Phase[] = ['cancelled', 'merged'];
 
@@ -79,11 +86,18 @@ function quiescent(state: Lifecycle): boolean {
   return state.quiescent === true && finished(state) && !state.pendingCosts?.length;
 }
 
+// A writer can authorize the next coding attempt for an exhausted feedback gate, not a different remedy.
+function exhaustedFeedbackRepair(state: Lifecycle, recovery: Recovery): boolean {
+  return state.prFeedback?.status === 'repairing' && recovery.status === 'exhausted' && recovery.action === 'repair' &&
+    recovery.job.taskId === null && recovery.job.stage !== 'code' && recovery.job.planHash === state.prFeedback.planHash;
+}
+
 // Shared by /sdlc retry and the status controls, so the status never offers a retry that would be rejected.
 function retryRefusal(state: Lifecycle): string | undefined {
   if (state.phase !== 'blocked' || !state.resumePhase) return 'Lifecycle is not blocked';
   if (state.amendment) return 'An amendment must complete before execution can resume';
-  if (state.recoveries?.some(recovery => ['waiting_approval', 'waiting_maintainer', 'exhausted', 'rejected'].includes(recovery.status))) {
+  if (state.recoveries?.some(recovery => ['waiting_approval', 'waiting_maintainer', 'exhausted', 'rejected'].includes(recovery.status) &&
+      !(state.resumePhase === 'coding' && exhaustedFeedbackRepair(state, recovery)))) {
     return 'Recovery requires a changed remedy or an approved amendment; retry cannot change its authority';
   }
   return undefined;
@@ -148,20 +162,11 @@ export class Controller {
       }
       return;
     }
+    let pull: FeaturePull | undefined;
     if (state.prNumber) {
-      const disposition = await this.platform.pullRequest(state.prNumber);
-      if (disposition === 'merged') {
-        state.phase = 'merged';
-        await this.platform.closeTasks(state);
-        await this.platform.save(record);
-        await this.status(state);
-        return;
-      }
-      if (disposition === 'closed' && state.phase !== 'cancelled') {
-        state.phase = 'cancelled';
-        await this.platform.save(record);
-        await this.status(state);
-      }
+      if (this.policy.prFeedback && !terminalPhases.includes(state.phase)) pull = await this.platform.feedbackPull(state);
+      const disposition = pull?.disposition ?? await this.platform.pullRequest(state.prNumber);
+      if (await this.stopIfClosed(record, disposition)) return;
     }
     if (!issue.open || !issue.labeled) {
       if (state.phase !== 'cancelled') await this.interrupt(record, 'cancelled');
@@ -169,7 +174,6 @@ export class Controller {
       return;
     }
     if (terminalPhases.includes(state.phase)) return;
-
     const comments = (await this.platform.comments(number)).sort((first, second) => first.id - second.id);
     const present = new Set(comments.map(comment => `comment:${comment.id}`));
     state.processedEvents = state.processedEvents.filter(key => present.has(key));
@@ -194,13 +198,20 @@ export class Controller {
         continue;
       }
       try {
-        if (state.phase === 'pr_open') {
+        if (state.phase === 'pr_open' && command.kind !== 'address' &&
+            !(this.policy.prFeedback && command.kind === 'invalid' && /^\/sdlc\s+address(?:\s|$)/.test(comment.body.trim()))) {
           throw new Error(`The feature pull request #${state.prNumber} is open; manage this change through PR review.`);
         }
         if (command.kind === 'invalid') {
           throw new Error(`${command.reason} Edited comments are not read, so post the corrected command in a new comment.`);
         }
-        if (command.kind === 'propose-maintenance') {
+        if (state.prFeedback && !['address', 'pause', 'resume', 'cancel', 'retry'].includes(command.kind)) {
+          throw new Error('PR feedback cannot replace the published plan. Open a separate issue for new scope.');
+        }
+        if (command.kind === 'address') {
+          beginFeedback(state, this.policy, command.round, { actor: comment.actor, commentId: comment.id, at: comment.createdAt },
+            this.clock().toISOString(), pull?.headSha);
+        } else if (command.kind === 'propose-maintenance') {
           if (!maintainer) throw new Error('Only maintainers can publish a baseline repair proposal');
           if (state.phase !== 'blocked') throw new Error('Maintenance publication requires a waiting lifecycle');
           const recovery = state.recoveries?.find(item => item.id === command.recoveryId);
@@ -287,6 +298,9 @@ export class Controller {
           const refusal = command.kind === 'retry' ? retryRefusal(state)
             : state.phase !== 'paused' || !state.resumePhase ? 'Lifecycle is not paused' : undefined;
           if (refusal) throw new Error(refusal);
+          if (command.kind === 'retry') {
+            for (const recovery of state.recoveries ?? []) if (exhaustedFeedbackRepair(state, recovery)) recovery.status = 'active';
+          }
           state.phase = state.resumePhase!;
           if (state.job) this.retainCost(state, state.job);
           state.job = undefined;
@@ -301,9 +315,25 @@ export class Controller {
       if (terminalPhases.includes(state.phase)) break;
     }
 
-    if (state.phase === 'pr_open') {
-      await this.status(state);
+    const round = state.prFeedback;
+    if (state.phase === 'pr_open' && (!round || round.status === 'done')) {
+      await this.status(state, pull?.headSha);
       return;
+    }
+    if (round && !terminalPhases.includes(state.phase)) {
+      if (!this.policy.prFeedback || !pull) {
+        if (state.phase !== 'blocked') {
+          state.error = 'PR feedback is no longer enabled. The round cannot continue.';
+          await this.interrupt(record, 'blocked');
+        }
+        await this.status(state);
+        return;
+      }
+      // Only an exact controller commit persisted before the ref write can resume across a lost acknowledgement.
+      const pending = round.pendingPush;
+      if (pull.headSha !== state.headSha && !(pending && pending.jobId === state.job?.id && pending.sha === pull.headSha)) {
+        return this.discardFeedback(record, pull);
+      }
     }
 
     if (state.retiredTasks.length) {
@@ -320,7 +350,8 @@ export class Controller {
 
     if (this.request(issue) !== (state.amendment?.request ?? state.request) && !['paused', 'blocked', 'cancelled'].includes(state.phase)) {
       await this.interrupt(record, 'blocked');
-      state.error = 'Issue text changed. Use /sdlc amend <feedback> to retain approved work or /sdlc revise <feedback> to start over.';
+      state.error = round ? 'Issue text changed. PR feedback cannot change the approved scope. Open a separate issue for new scope.' :
+        'Issue text changed. Use /sdlc amend <feedback> to retain approved work or /sdlc revise <feedback> to start over.';
       await this.platform.save(record);
     }
     await this.status(state);
@@ -329,17 +360,27 @@ export class Controller {
     if (current.branch !== state.baseBranch ||
         await this.platform.trustedPathsChanged(state.controlSha, controlRevision(current))) {
       await this.interrupt(record, 'blocked');
-      state.error = 'The trusted revision changed. A maintainer can use /sdlc amend <feedback> to retain work, or /sdlc revise <feedback> to start over.';
+      state.error = round ? 'The trusted revision changed. PR feedback cannot continue under a different trusted revision.' :
+        'The trusted revision changed. A maintainer can use /sdlc amend <feedback> to retain work, or /sdlc revise <feedback> to start over.';
       await this.platform.save(record);
       await this.status(state);
       return;
     }
 
     if (state.job) {
+      const triage = state.job.purpose === 'pr_feedback';
+      if (round?.status === 'repairing' && pull && !pull.draft) {
+        await this.platform.setDraft(pull, true);
+        pull.draft = true;
+      }
       await this.collect(record);
       if (state.job || ['blocked', 'awaiting_approval'].includes(state.phase)) {
         await this.status(state);
         return;
+      }
+      if (triage) {
+        pull = await this.currentFeedbackPull(record);
+        if (!pull) return;
       }
     }
     if (controlRevision(current) !== state.controlSha) {
@@ -367,6 +408,7 @@ export class Controller {
         await this.platform.save(record);
       }
     }
+    if (round?.status === 'repairing' && pull && !pull.draft) await this.platform.setDraft(pull, true);
     if (state.phase === 'publishing') {
       try { assertPublishable(state); }
       catch (error) {
@@ -377,11 +419,29 @@ export class Controller {
         await this.status(state);
         return;
       }
-      state.prNumber = await this.platform.publish(state);
+      const number = await this.platform.publish(state);
+      if (state.prNumber && state.prNumber !== number) throw new Error('Feedback cannot change the feature PR');
+      state.prNumber = number;
       state.phase = 'pr_open';
+      if (round) {
+        round.repairedSha = state.headSha;
+        round.status = 'replying';
+      } else if (this.policy.prFeedback?.autoRound) {
+        beginFeedback(state, this.policy, 1, 'auto', this.clock().toISOString());
+      }
       await this.platform.save(record);
-      await this.status(state);
-      return;
+      if (state.prFeedback) {
+        pull = await this.currentFeedbackPull(record);
+        if (!pull) return;
+      }
+    }
+    if (state.phase === 'pr_open' && state.prFeedback && pull) {
+      if (state.prFeedback.status === 'waiting' && await this.settleFeedback(record, pull)) {
+        // Review pagination can outlive the head we started collecting from.
+        if (!await this.currentFeedbackPull(record)) return;
+        await this.platform.save(record);
+      }
+      if (state.prFeedback.status === 'replying') await this.replyToFeedback(record, pull);
     }
     const stage = stages[state.phase];
     if (stage) {
@@ -397,6 +457,104 @@ export class Controller {
       }
     }
     await this.status(state);
+  }
+
+  private async stopIfClosed(record: RecordState, disposition: FeaturePull['disposition']): Promise<boolean> {
+    const state = record.state;
+    if (disposition === 'open' || disposition === 'closed' && state.phase === 'cancelled') return false;
+    if (disposition === 'closed' || state.job) await this.interrupt(record, 'cancelled');
+    if (disposition === 'merged') {
+      state.phase = 'merged';
+      await this.platform.closeTasks(state);
+      await this.platform.save(record);
+    }
+    await this.status(state);
+    return true;
+  }
+
+  private async currentFeedbackPull(record: RecordState): Promise<FeaturePull | undefined> {
+    const pull = await this.platform.feedbackPull(record.state);
+    if (await this.stopIfClosed(record, pull.disposition)) return;
+    if (pull.headSha === record.state.headSha) return pull;
+    await this.discardFeedback(record, pull);
+  }
+
+  private async discardFeedback(record: RecordState, pull: FeaturePull): Promise<void> {
+    const state = record.state;
+    const round = state.prFeedback!;
+    round.findings = [];
+    round.findingsHash = undefined;
+    round.verdicts = [];
+    round.pendingPush = undefined;
+    round.status = 'done';
+    state.feedback = '';
+    state.error = 'PR feedback stopped. The PR head changed outside the registered job. Findings were discarded.';
+    await this.interrupt(record, 'pr_open');
+    await this.status(state, pull.headSha);
+  }
+
+  private async settleFeedback(record: RecordState, pull: FeaturePull): Promise<boolean> {
+    const state = record.state;
+    const round = state.prFeedback!;
+    const policy = this.policy.prFeedback!;
+    const timeout = this.clock().getTime() - Date.parse(round.startedAt) >= policy.settleMinutes * 60_000;
+    const missing: typeof round.missingSources = [];
+    let threads: AsyncIterable<CopilotThread> | undefined;
+    if (policy.sources.includes('copilot_review')) {
+      const review = await this.platform.copilotReview(state, !timeout && !pull.reviewPending && !round.reviewRequest);
+      if (review === 'complete') threads = this.platform.copilotThreads(state, pull);
+      else {
+        missing.push('copilot_review');
+        if (review === 'pending' || review === 'unavailable') {
+          round.reviewRequest = review;
+          await this.platform.save(record);
+        }
+      }
+    }
+    const scan = policy.sources.includes('pipeline_codeql') ?
+      state.evidence.find(item => item.stage === 'scan' && item.sha === round.headSha && item.advisories) : undefined;
+    if (policy.sources.includes('pipeline_codeql') && !scan) missing.push('pipeline_codeql');
+    if (missing.length && !timeout) return false;
+    round.missingSources = missing;
+    await collectFindings(round, threads, scan);
+    if (round.status === 'triaging') state.phase = 'triaging';
+    return true;
+  }
+
+  private async replyToFeedback(record: RecordState, pull: FeaturePull): Promise<void> {
+    const state = record.state;
+    const round = state.prFeedback!;
+    assertApproved(state);
+    const repaired = round.verdicts.some(item => item.verdict === 'fix');
+    if (!round.triageJobId || round.planHash !== state.plan!.hash || round.findingsHash !== digest(round.findings) ||
+        (repaired ? !round.repairJobId || round.repairedSha !== state.headSha || round.headSha === state.headSha ||
+          nextPublicationPhase(state) !== 'publishing' : round.headSha !== state.headSha)) {
+      throw new Error('Cannot reply without a current, completed PR feedback round');
+    }
+    if (repaired && pull.draft) await this.platform.setDraft(pull, false);
+    if (!repaired) await this.platform.comment(state.issueNumber, `feedback:r${round.round}`, feedbackSummary(round));
+    // Resolve duplicates only after their primary thread has actually been resolved.
+    const ordered = [...round.verdicts].sort((a, b) => Number(a.verdict === 'duplicate') - Number(b.verdict === 'duplicate'));
+    for (const verdict of ordered) {
+      const finding = round.findings.find(item => item.id === verdict.id)!;
+      if (finding.source !== 'copilot_review') continue;
+      const primary = round.findings.find(item => item.id === verdict.duplicateOf);
+      const fixed = verdict.verdict === 'fix' || primary?.source === 'copilot_review' &&
+        round.verdicts.some(item => item.id === primary.id && item.verdict === 'fix') &&
+        primary.threads.every(thread => round.resolvedThreadIds.includes(thread.id));
+      const resolve = this.policy.prFeedback!.resolveFixedBotThreads && fixed;
+      for (const thread of finding.threads) {
+        const replied = round.repliedThreadIds.includes(thread.id);
+        if (round.resolvedThreadIds.includes(thread.id) || replied && !resolve) continue;
+        const result = await this.platform.respondToThread(state, thread, feedbackReply(round, verdict), resolve);
+        if (!replied && result.replied) round.repliedThreadIds.push(thread.id);
+        if (result.resolved) round.resolvedThreadIds.push(thread.id);
+        await this.platform.save(record);
+      }
+    }
+    for (const { fingerprint } of round.findings) round.fingerprints.push({ fingerprint, round: round.round });
+    round.status = 'done';
+    await this.platform.save(record);
   }
 
   private async send(record: RecordState): Promise<void> {
@@ -468,6 +626,16 @@ export class Controller {
       report = reportSchema.parse(await this.platform.report(run, job));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
       validateChanges(report.changes, job.stage, this.policy);
+      if (report.advisories && (job.stage !== 'scan' || report.outcome !== 'pass')) {
+        throw new Error('Only a passing scan can report CodeQL advisories');
+      }
+      if (job.purpose === 'pr_feedback') {
+        validateTriage(state, job, report, this.policy,
+          report.verdicts?.some(item => item.verdict === 'fix') ? await this.platform.baselineTests(state) : []);
+      } else if (report.verdicts || report.findingsHash) throw new Error('Only PR feedback triage can report verdicts');
+      if (state.prFeedback && job.stage === 'code' && report.outcome === 'pass' && !report.changes.length) {
+        throw new Error('A PR feedback repair requires a change');
+      }
       if (report.integrationHash && job.stage !== 'integrate') throw new Error('Only registered integration jobs may return an integration hash');
       if (report.baselineCoverage && job.purpose !== 'baseline_preflight') {
         throw new Error('Only a registered baseline preflight may report baseline coverage');
@@ -504,7 +672,21 @@ export class Controller {
         if (age <= this.policy.jobTimeoutMinutes * 60_000) throw error;
         return this.failed(record, `Worker result remained unavailable: ${this.message(error)}`);
       }
-      return this.failed(record, `Worker output rejected: ${this.message(error)}`);
+      const message = `Worker output rejected: ${this.message(error)}`;
+      if (state.prFeedback) {
+        state.error = message.slice(0, 12000);
+        return this.interrupt(record, 'blocked');
+      }
+      return this.failed(record, message);
+    }
+    if (job.purpose === 'pr_feedback') {
+      recordUsageResult(state, job, report.outcome, state.headSha);
+      state.job = undefined;
+      state.failures = 0;
+      state.error = undefined;
+      acceptTriage(state, report.verdicts!);
+      await this.platform.save(record);
+      return;
     }
     if (report.outcome !== 'pass') recordUsageResult(state, job, report.outcome, state.headSha);
     if (job.stage === 'maintain' && report.outcome === 'pass') {
@@ -596,6 +778,12 @@ export class Controller {
     }
     if (report.blocker) {
       const recovery = routeRecovery(state, job, report, this.policy, baselineTests!, this.clock().toISOString());
+      if (exhaustedFeedbackRepair(state, recovery) && state.repairs >= this.policy.maxRepairs) state.resumePhase = 'coding';
+      if (state.prFeedback && state.phase === 'maintaining') {
+        state.phase = 'blocked';
+        state.maintenanceRecovery = undefined;
+        state.error = 'PR feedback cannot change the baseline. A maintainer must handle this recovery separately.';
+      }
       await this.offerAmendment(state);
       await this.platform.save(record);
       await this.platform.comment(state.issueNumber, `recovery:${recovery.id}`,
@@ -624,14 +812,23 @@ export class Controller {
       const sha = await this.platform.applyIntegration(state, job, report.integrationHash!);
       recordChange(state, sha);
     } else if (report.changes.length) {
+      const round = state.prFeedback;
       try {
         const patches = validateDependencyChanges(state, job, report.changes);
-        const sha = await this.platform.applyChanges(state, job, report.changes);
+        const sha = await this.platform.applyChanges(state, job, report.changes, round ? async sha => {
+          round.pendingPush = { jobId: job.id, sha };
+          await this.platform.save(record);
+        } : undefined);
+        if (round) {
+          if (sha === job.inputSha) throw new Error('A feedback change must produce a new commit');
+          round.pendingPush = undefined;
+          if (job.stage === 'code') round.repairJobId ??= job.id;
+        }
         recordChange(state, sha);
         if (patches.length) state.dependencyPatches = [...(state.dependencyPatches ?? []).filter(existing =>
           !patches.some(patch => patch.path === existing.path)), ...patches.map(patch => ({ ...patch, outputSha: sha }))];
       } catch (error) {
-        if (error instanceof Error && 'status' in error) throw error;
+        if (round?.pendingPush || error instanceof Error && 'status' in error) throw error;
         return this.failed(record, `Publisher rejected changes: ${this.message(error)}`);
       }
     }
@@ -692,8 +889,9 @@ export class Controller {
       if (job.purpose === 'dependency_repair') enterPreflight(state, 'installed', 'decomposing');
     } else {
       state.evidence = state.evidence.filter(item => item.stage !== job.stage);
-      state.evidence.push({ stage: job.stage, sha: state.headSha, jobId: job.id, runId: run.id, summary: report.summary });
-      if (state.decisionRecovery) {
+      state.evidence.push({ stage: job.stage, sha: state.headSha, jobId: job.id, runId: run.id, summary: report.summary,
+        ...(report.advisories && this.policy.prFeedback?.sources.includes('pipeline_codeql') ? { advisories: report.advisories } : {}) });
+      if (state.decisionRecovery || state.prFeedback) {
         if (job.stage === 'document' && report.changes.length) {
           state.evidence = state.evidence.filter(item => item.stage !== 'document');
         }
@@ -743,7 +941,7 @@ export class Controller {
   }
 
   private async recoverCheckpoint(record: RecordState, job: Job, run: Run): Promise<boolean> {
-    if (!['code', 'security', 'test', 'document', 'review'].includes(job.stage)) return false;
+    if (job.purpose === 'pr_feedback' || !['code', 'security', 'test', 'document', 'review'].includes(job.stage)) return false;
     let report: Report;
     let baseline: string[];
     try {
@@ -770,7 +968,7 @@ export class Controller {
   }
 
   private async offerAmendment(state: Lifecycle): Promise<void> {
-    if (state.phase !== 'blocked' || state.amendment || !state.approval) return;
+    if (state.prFeedback || state.phase !== 'blocked' || state.amendment || !state.approval) return;
     const recovery = state.recoveries?.find(item => item.status === 'waiting_approval');
     if (!recovery) return;
     const baseline = await this.platform.baseline();
@@ -843,10 +1041,11 @@ export class Controller {
     await this.platform.save(record);
   }
 
-  private async interrupt(record: RecordState, phase: 'paused' | 'cancelled' | 'blocked'): Promise<void> {
+  private async interrupt(record: RecordState, phase: 'paused' | 'cancelled' | 'blocked' | 'pr_open'): Promise<void> {
     const state = record.state;
     const job = state.job;
-    if (!['paused', 'blocked', 'cancelled', 'merged'].includes(state.phase)) state.resumePhase = state.phase;
+    if (phase === 'pr_open') state.resumePhase = undefined;
+    else if (!['paused', 'blocked', 'cancelled', 'merged'].includes(state.phase)) state.resumePhase = state.phase;
     state.phase = phase;
     if (job) this.retainCost(state, job);
     state.job = undefined;
@@ -868,7 +1067,7 @@ export class Controller {
         'Available primary-agent telemetry only; missing/legacy runs and separate detection inference are not covered.';
   }
 
-  private async status(state: Lifecycle): Promise<void> {
+  private async status(state: Lifecycle, headSha?: string): Promise<void> {
     const permissionText = (plan: NonNullable<Lifecycle['plan']>) => plan.policy ?
       `\n\nProposed repair permissions and pinned dependencies (included in the plan hash):\n\n\`\`\`json\n${JSON.stringify(plan.policy, null, 2)}\n\`\`\`` : '';
     const amendment = state.amendment;
@@ -910,13 +1109,23 @@ export class Controller {
         `\`${item.id}\` ${item.action}/${item.status} (${item.attempts} automatic attempts)`).join('; ')}.\n\n` : '') +
       (state.error ? `${state.error}\n\n` : '') +
       (state.prNumber ? `Feature PR: #${state.prNumber}\n\n` : '') +
-      (['pr_open', 'merged', 'cancelled'].includes(state.phase)
-        ? 'This lifecycle no longer accepts `/sdlc` commands. Continue through pull request review.'
-        : this.controls(state)));
+      (state.prFeedback ? `${feedbackStatus(state.prFeedback)}\n\n` : '') +
+      this.controls(state, headSha));
   }
 
   // Lists only commands the current state can accept; maintainer-only commands are marked.
-  private controls(state: Lifecycle): string {
+  private controls(state: Lifecycle, headSha?: string): string {
+    const refusal = feedbackRefusal(state, this.policy, headSha);
+    if (!refusal) {
+      return `Controls: \`/sdlc address r${(state.prFeedback?.round ?? 0) + 1}\` on this issue (requester or maintainer).`;
+    }
+    if (state.phase === 'pr_open' && state.prFeedback && state.prFeedback.status !== 'done') {
+      return 'The feedback round is active. No other `/sdlc` command is available now.';
+    }
+    if (state.phase === 'pr_open' && this.policy.prFeedback && !state.error) return refusal;
+    if (['pr_open', 'merged', 'cancelled'].includes(state.phase)) {
+      return 'This lifecycle no longer accepts `/sdlc` commands. Continue through pull request review.';
+    }
     const commands: string[] = [];
     if (state.phase === 'awaiting_approval' && state.plan) commands.push(`\`/sdlc approve v${state.plan.version}\``);
     if (state.phase === 'awaiting_amendment' && state.amendment?.plan) {
@@ -925,8 +1134,11 @@ export class Controller {
     if (state.phase === 'paused' && state.resumePhase) commands.push('`/sdlc resume` (maintainer)');
     if (!retryRefusal(state)) commands.push('`/sdlc retry` (maintainer)');
     if (!pauseRefusal(state)) commands.push('`/sdlc pause`');
-    if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
-    commands.push('`/sdlc revise <feedback>`', '`/sdlc cancel`');
+    if (!state.prFeedback) {
+      if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
+      commands.push('`/sdlc revise <feedback>`');
+    }
+    commands.push('`/sdlc cancel`');
     return `Controls: ${commands.join(', ')}.`;
   }
 

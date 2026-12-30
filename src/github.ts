@@ -5,7 +5,9 @@ import { digest } from './domain.ts';
 import { isProtectedPath, isTestPath, mergeSnapshots, validateChanges } from './changes.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
-import { costSchema, lifecycleSchema, migrateLifecycle, reportSchema, targetRefSchema, type Change, type Cost, type Policy, type Report } from './contracts.ts';
+import { costSchema, lifecycleSchema, migrateLifecycle, reportSchema, targetRefSchema, type Change, type Cost,
+  type FeedbackThread, type Policy, type Report } from './contracts.ts';
+import { feedbackSummary, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { activeDecisions, assertPublishable, formatObservedModels, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
 import { RetryablePlatformError, type Baseline, type Comment, type Issue, type Platform, type RecordState, type Run } from './controller.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
@@ -63,6 +65,33 @@ function boundedMarkdown(markdown: string, maxBytes: number, overflowNotice: str
 export interface TargetBinding extends TargetRef { api: Octokit }
 
 type Scope = { owner: string; repo: string };
+
+const reviewer = 'copilot-pull-request-reviewer';
+const copilotBot = (user: { type: string; login: string } | null) =>
+  user?.type === 'Bot' && (user.login === reviewer || user.login === `${reviewer}[bot]`);
+const featureMarker = (state: Lifecycle) => `<!-- sdlc:feature:${state.issueNumber}:${state.plan!.hash} -->`;
+type Page<T> = { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
+type ReviewComment = {
+  fullDatabaseId: string | number | null;
+  author: { __typename: string; login: string } | null;
+  body: string;
+  pullRequestReview: { commit: { oid: string } | null } | null;
+};
+type ReviewThread = { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number | null;
+  comments: { nodes: ReviewComment[] } };
+const commentFields = 'fullDatabaseId body author { __typename login } pullRequestReview { commit { oid } }';
+
+function copilotRoot(comment: ReviewComment | undefined, head: string): comment is ReviewComment {
+  return comment?.author?.__typename === 'Bot' && comment.author.login === reviewer &&
+    comment.pullRequestReview?.commit?.oid === head;
+}
+
+function nextCursor(page: Page<unknown>, previous: string | null): string | null {
+  if (!page.pageInfo.hasNextPage) return null;
+  const cursor = page.pageInfo.endCursor;
+  if (!cursor || previous === cursor) throw new Error('Invalid review pagination cursor');
+  return cursor;
+}
 
 export class GitHub implements Platform {
   // Issues, Git data, pull requests, and checks live in the target; state, dispatch, and run evidence stay in the control plane.
@@ -499,7 +528,7 @@ export class GitHub implements Platform {
     return { sha: commit.tree.sha, files: new Map(data.tree.map(item => [item.path!, item])) };
   }
 
-  async applyChanges(state: Lifecycle, job: Job, changes: Change[]): Promise<string> {
+  async applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>): Promise<string> {
     validateChanges(changes, job.stage, this.policy);
     validateDependencyChanges(state, job, changes);
     if (state.headSha !== job.inputSha) throw new Error('Source commit changed during publication');
@@ -507,11 +536,13 @@ export class GitHub implements Platform {
     let head: string;
     try { head = await this.head(state.branch); }
     catch (error) {
-      if (!missing(error)) throw error;
+      if (!missing(error) || state.prNumber) throw error;
       await this.api.git.createRef({ ...this.scope, ref: `refs/heads/${state.branch}`, sha: job.inputSha });
       head = job.inputSha;
     }
     if (head !== job.inputSha) {
+      const pending = state.prFeedback?.pendingPush;
+      if (state.prNumber && (pending?.jobId !== job.id || pending.sha !== head)) throw new Error('Feature PR head changed');
       const { data: commit } = await this.api.git.getCommit({ ...this.scope, commit_sha: head });
       if (commit.message !== message || commit.parents.length !== 1 || commit.parents[0]!.sha !== job.inputSha) {
         throw new Error('Working branch changed outside the active job');
@@ -569,7 +600,16 @@ export class GitHub implements Platform {
         type: 'blob' as const, ...(change.content === null ? { sha: null } : { content: change.content }),
       })),
     });
+    if (state.prNumber && tree.sha === source.sha) throw new Error('A feedback repair must change the source tree');
     const { data: commit } = await this.api.git.createCommit({ ...this.scope, message, tree: tree.sha, parents: [job.inputSha] });
+    if (state.prNumber) {
+      if (!beforePush) throw new Error('Missing feedback publication intent');
+      await beforePush(commit.sha);
+      const pull = await this.feedbackPull(state);
+      if (pull.disposition !== 'open' || !pull.draft || pull.headSha !== job.inputSha) {
+        throw new Error('The draft PR changed before the feedback push');
+      }
+    }
     if (await this.head(state.branch) !== job.inputSha) throw new Error('Working branch moved before publication');
     await this.api.git.updateRef({ ...this.scope, ref: `heads/${state.branch}`, sha: commit.sha, force: false });
     return commit.sha;
@@ -578,12 +618,16 @@ export class GitHub implements Platform {
   async publish(state: Lifecycle): Promise<number> {
     assertPublishable(state);
     if (await this.head(state.branch) !== state.headSha) throw new Error('Final branch differs from reviewed commit');
-    const marker = `<!-- sdlc:feature:${state.issueNumber}:${state.plan!.hash} -->`;
+    const marker = featureMarker(state);
     const existing = await this.api.paginate(this.api.pulls.list, { ...this.scope, state: 'all',
       head: `${this.scope.owner}:${state.branch}`, base: state.baseBranch, per_page: 100 });
     const mine = existing.filter(candidate => candidate.user?.login === this.botLogin && candidate.body?.startsWith(marker));
     if (existing.length > mine.length) throw new Error('Working branch already has an unrelated pull request');
-    let pullNumber = mine.find(candidate => candidate.state === 'open')?.number;
+    const open = mine.find(candidate => candidate.state === 'open');
+    if (state.prNumber && (open?.number !== state.prNumber || !open.draft || open.head.sha !== state.headSha)) {
+      throw new Error('Feedback publication requires the original draft PR at the gated head');
+    }
+    let pullNumber = open?.number;
     if (!pullNumber && mine.length) throw new Error('The feature pull request for this plan was already closed');
     const issueUrl = `https://github.com/${this.scope.owner}/${this.scope.repo}/issues/${state.issueNumber}`;
     const runUrl = (id: number) => `https://github.com/${this.control.owner}/${this.control.repo}/actions/runs/${id}`;
@@ -617,7 +661,7 @@ export class GitHub implements Platform {
         `Approved by @${state.approval!.actor}. Plan hash: \`${state.plan!.hash}\`.\n\n` +
         `## Delegated decisions\n\n${decisions || 'None'}\n\n` +
         `Full decision rationale and evidence are recorded in the [issue timeline](${issueUrl}).\n\n` +
-        `Reviewed commit: \`${state.headSha}\`.\n\n## Cost\n\n` +
+        `Reviewed commit${this.policy.prFeedback ? ' at PR creation' : ''}: \`${state.headSha}\`.\n\n## Cost\n\n` +
         `Configuration at PR creation:\n\n\`\`\`json\n${configuration}\n\`\`\`\n\n` +
         'The model setting is a configured selector, not a resolved per-run model. ' +
         'The credit limit applies separately to each inference job, not each turn; earlier runs may have used different settings.\n\n' +
@@ -645,15 +689,21 @@ export class GitHub implements Platform {
     }
     const reviewMarker = `<!-- sdlc:review:${state.headSha} -->`;
     const reviews = await this.api.paginate(this.api.pulls.listReviews, { ...this.scope, pull_number: pullNumber, per_page: 100 });
-    if (!reviews.some(review => review.user?.login === this.botLogin && review.body.startsWith(reviewMarker))) {
+    if (!reviews.some(review => review.user?.login === this.botLogin && review.body.startsWith(reviewMarker) &&
+        (!state.prFeedback || review.commit_id === state.headSha))) {
+      const review = neutralizeClosingKeywords(state.evidence.find(item => item.stage === 'review')!.summary);
+      const summary = state.prFeedback ? `${boundedMarkdown(review, 22_000, `See ${issueUrl}.`)}\n\n` +
+        neutralizeClosingKeywords(feedbackSummary(state.prFeedback)) : review;
       await this.api.pulls.createReview({ ...this.scope, pull_number: pullNumber, commit_id: state.headSha,
-        event: 'COMMENT', body: `${reviewMarker}\n## Independent agent review\n\n` +
-          neutralizeClosingKeywords(state.evidence.find(item => item.stage === 'review')!.summary) });
+        event: 'COMMENT', body: `${reviewMarker}\n## Independent agent review\n\n${summary}` });
     }
     const checks = await this.api.paginate(this.api.checks.listForRef, { ...this.scope, ref: state.headSha, check_name: 'SDLC / Complete', per_page: 100 });
-    if (!checks.some(check => `${check.app?.slug}[bot]` === this.botLogin && check.conclusion === 'success')) {
-      await this.api.checks.create({ ...this.scope, name: 'SDLC / Complete', head_sha: state.headSha,
+    const complete = (check: typeof checks[number]) => `${check.app?.slug}[bot]` === this.botLogin && check.conclusion === 'success' &&
+      (!state.prFeedback || check.name === 'SDLC / Complete' && check.head_sha === state.headSha && check.status === 'completed');
+    if (!checks.some(complete)) {
+      const { data } = await this.api.checks.create({ ...this.scope, name: 'SDLC / Complete', head_sha: state.headSha,
         status: 'completed', conclusion: 'success', output: { title: 'Approved plan and current-commit gates passed', summary: evidence } });
+      if (state.prFeedback && !complete(data)) throw new Error('The feedback completion check was not confirmed on the gated head');
     }
     return pullNumber;
   }
@@ -661,6 +711,109 @@ export class GitHub implements Platform {
   async pullRequest(number: number): Promise<'open' | 'closed' | 'merged'> {
     const { data } = await this.api.pulls.get({ ...this.scope, pull_number: number });
     return data.merged ? 'merged' : data.state === 'closed' ? 'closed' : 'open';
+  }
+
+  async feedbackPull(state: Lifecycle): Promise<FeaturePull> {
+    const { data } = await this.api.pulls.get({ ...this.scope, pull_number: state.prNumber! });
+    const disposition = data.merged ? 'merged' : data.state === 'closed' ? 'closed' : 'open';
+    if (disposition === 'open' && (data.user?.login !== this.botLogin || !data.body?.startsWith(featureMarker(state)) ||
+        data.head.ref !== state.branch || data.base.ref !== state.baseBranch || typeof data.draft !== 'boolean')) {
+      throw new Error('Feedback requires the original controller-owned feature PR');
+    }
+    return { disposition, id: data.node_id, headSha: data.head.sha, draft: data.draft === true,
+      reviewPending: data.requested_reviewers?.some(copilotBot) ?? false };
+  }
+
+  async copilotReview(state: Lifecycle, request: boolean): Promise<'complete' | 'waiting' | 'pending' | 'unavailable'> {
+    const pull = { ...this.scope, pull_number: state.prNumber! };
+    const reviews = (await this.api.paginate(this.api.pulls.listReviews, { ...pull, per_page: 100 }))
+      .filter(review => copilotBot(review.user) && review.commit_id === state.headSha);
+    const checks = (await this.api.paginate(this.api.checks.listForRef, {
+      ...this.scope, ref: state.headSha, check_name: reviewer, per_page: 100,
+    })).filter(check => check.head_sha === state.headSha && check.name === reviewer);
+    const pending = checks.some(check => check.status !== 'completed') || reviews.some(review => review.state === 'PENDING');
+    if (reviews.length && checks.length && !pending) return 'complete';
+    if (!request || pending || reviews.length) return 'waiting';
+    try {
+      await this.api.request('POST /repos/{owner}/{repo}/pulls/{pull_number}/copilot-code-review', pull);
+    } catch (error) {
+      if (!(error instanceof Error) || !('status' in error)) throw error;
+      if (error.status === 422) return 'unavailable';
+      if (error.status !== 409) throw error;
+    }
+    return 'pending';
+  }
+
+  async *copilotThreads(state: Lifecycle, pull: FeaturePull): AsyncGenerator<CopilotThread> {
+    let after: string | null = null;
+    do {
+      const { node } = await this.api.graphql<{ node: { state: string; headRefOid: string; reviewThreads: Page<ReviewThread> } }>(
+        `query($id: ID!, $after: String) {
+          node(id: $id) { ... on PullRequest {
+            state headRefOid reviewThreads(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes { id isResolved isOutdated path line comments(first: 1) { nodes { ${commentFields} } } }
+            }
+          } }
+        }`, { id: pull.id, after });
+      if (node.state !== 'OPEN' || node.headRefOid !== state.headSha) throw new Error('PR changed during feedback collection');
+      for (const thread of node.reviewThreads.nodes) {
+        const first = thread.comments.nodes[0];
+        if (thread.isResolved !== false || thread.isOutdated !== false || !copilotRoot(first, state.headSha)) continue;
+        yield { thread: { id: thread.id, commentId: Number(first.fullDatabaseId) }, path: thread.path,
+          line: thread.line ?? undefined, text: first.body };
+      }
+      after = nextCursor(node.reviewThreads, after);
+    } while (after);
+  }
+
+  async setDraft(pull: FeaturePull, draft: boolean): Promise<void> {
+    if (pull.draft === draft) return;
+    const action = draft ? 'convertPullRequestToDraft' : 'markPullRequestReadyForReview';
+    const result = await this.api.graphql<Record<string, { pullRequest: { isDraft: boolean; headRefOid: string } }>>(
+      `mutation($id: ID!) {
+        ${action}(input: {pullRequestId: $id}) { pullRequest { isDraft headRefOid } }
+      }`, { id: pull.id });
+    const updated = result[action]?.pullRequest;
+    if (updated?.isDraft !== draft || updated.headRefOid !== pull.headSha) throw new Error('The PR draft transition was not confirmed');
+  }
+
+  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean) {
+    const round = state.prFeedback!;
+    const marker = `<!-- sdlc:feedback:r${round.round}:${thread.id} -->`;
+    let replied = round.repliedThreadIds.includes(thread.id);
+    let after: string | null = null;
+    do {
+      const { node } = await this.api.graphql<{ node: {
+        repository: { nameWithOwner: string }; pullRequest: { state: string; number: number; headRefOid: string };
+        isResolved: boolean; comments: Page<ReviewComment>;
+      } }>(`query($id: ID!, $after: String) {
+        node(id: $id) { ... on PullRequestReviewThread {
+          repository { nameWithOwner } pullRequest { state number headRefOid } isResolved
+          comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ${commentFields} } }
+        } }
+      }`, { id: thread.id, after });
+      const first = node.comments.nodes[0];
+      if (!sameRepository(node.repository.nameWithOwner, `${this.scope.owner}/${this.scope.repo}`) ||
+          node.pullRequest.number !== state.prNumber || node.pullRequest.state !== 'OPEN' || node.pullRequest.headRefOid !== state.headSha ||
+          !after && (!copilotRoot(first, round.headSha) || Number(first.fullDatabaseId) !== thread.commentId)) {
+        throw new Error('The PR or Copilot review thread binding changed');
+      }
+      replied ||= node.comments.nodes.some(item => item.author?.__typename === 'Bot' &&
+        `${item.author.login}[bot]` === this.botLogin && item.body.startsWith(marker));
+      if (node.isResolved && (replied || !node.comments.pageInfo.hasNextPage)) return { replied, resolved: true };
+      after = nextCursor(node.comments, after);
+    } while (after && !replied);
+    if (!replied) {
+      await this.api.pulls.createReplyForReviewComment({ ...this.scope, pull_number: state.prNumber!,
+        comment_id: thread.commentId, body: `${marker}\n${body}` });
+    }
+    if (resolve) {
+      const result = await this.api.graphql<{ resolveReviewThread: { thread: { isResolved: boolean } } }>(
+        `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }`, { id: thread.id });
+      if (!result.resolveReviewThread.thread.isResolved) throw new Error('Thread resolution was not confirmed');
+    }
+    return { replied: true, resolved: resolve };
   }
 
   async closeTasks(state: Lifecycle): Promise<void> {

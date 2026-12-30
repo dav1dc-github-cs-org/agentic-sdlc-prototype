@@ -5,9 +5,10 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { assessChanges, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges, type Capabilities } from './changes.ts';
-import { blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change,
+import { advisoriesSchema, blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change,
   type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
+import { feedbackFixes } from './feedback.ts';
 import { GitHub } from './github.ts';
 import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type Stage,
   type TargetRef } from './lifecycle.ts';
@@ -157,9 +158,14 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
     writeDraft(join(workspace, 'source'), changes);
   }
   restoreCheckpoint(record.state, join(workspace, 'source'), policy, capabilities.immutableTests);
+  // A scan receipt and the full round contain untriaged or declined text. Do not pass them through the ordinary state.
+  const { prFeedback, ...state } = record.state;
+  state.evidence = state.evidence.map(({ advisories, ...item }) => item);
   writeFileSync(join(workspace, '.sdlc-context.json'), JSON.stringify({
-    state: record.state, policy, capabilities,
-    decisions: record.state.job!.purpose ? [] : activeDecisions(record.state),
+    state, policy, capabilities,
+    decisions: job.purpose && job.purpose !== 'pr_feedback' ? [] : activeDecisions(record.state),
+    ...(job.purpose === 'pr_feedback' ? { findings: prFeedback!.findings } : {}),
+    ...(prFeedback?.status === 'repairing' && ['code', 'review'].includes(job.stage) ? { repairs: feedbackFixes(prFeedback) } : {}),
   }, null, 2));
   mkdirSync(join(workspace, '.sdlc-output'), { recursive: true });
   if (input.stage === 'security' || input.stage === 'code') {
@@ -190,7 +196,8 @@ function collect(): void {
   const raw = workerReportSchema.parse(JSON.parse(readFileSync(join(workspace, '.sdlc-output/report.json'), 'utf8')));
   const changes = collectChanges(join(workspace, 'source'), job.inputSha, job.stage, context.policy);
   validateChanges(changes, job.stage, context.policy, context.capabilities?.immutableTests ?? []);
-  const report = reportSchema.parse({ ...raw, jobId: job.id, inputSha: job.inputSha, changes });
+  const report = reportSchema.parse({ ...raw, jobId: job.id, inputSha: job.inputSha, changes,
+    ...(job.purpose === 'pr_feedback' ? { findingsHash: job.findingsHash } : {}) });
   writeFileSync(join(workspace, '.sdlc-output/result.json'), JSON.stringify(report));
 }
 
@@ -234,7 +241,7 @@ function checks(): void {
   const stage = process.env.SDLC_STAGE;
   if (!['scan', 'validate', 'integrate'].includes(stage ?? '')) throw new Error('Unexpected check stage');
   const results = JSON.parse(process.env.SDLC_CHECK_RESULTS ?? '{}') as Record<string, {
-    result?: string; outputs?: { diagnostics?: string; blocker?: string; integration_hash?: string; coverage?: string };
+    result?: string; outputs?: { diagnostics?: string; blocker?: string; integration_hash?: string; coverage?: string; advisories?: string };
   }>;
   // A foreign target's Reader-zone source job fetches its code and computes its integration; nothing else may reach it.
   const target = Boolean(process.env.SDLC_TARGET_ID);
@@ -286,6 +293,7 @@ function checks(): void {
   if (stage === 'scan' && !failed.length && results.coverage?.result === 'success' && measured && measured.length <= 200) {
     try { baselineCoverage = coverageNumbersSchema.parse(JSON.parse(measured)); } catch { /* Malformed numbers add no context. */ }
   }
+  const advisories = !failed.length && stage === 'scan' && results.codeql?.outputs?.advisories;
   const url = `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   const report = reportSchema.parse({ jobId, inputSha,
     outcome: failed.length ? 'changes_requested' : 'pass',
@@ -295,6 +303,7 @@ function checks(): void {
         'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.',
     ...(blocker ? { blocker } : {}), ...(stage === 'integrate' && !failed.length ? { integrationHash } : {}),
     ...(baselineCoverage ? { baselineCoverage } : {}),
+    ...(advisories ? { advisories: advisoriesSchema.parse(JSON.parse(advisories)) } : {}),
     changes: [],
   });
   mkdirSync('.sdlc-output', { recursive: true });

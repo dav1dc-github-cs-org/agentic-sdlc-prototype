@@ -6,7 +6,9 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Controller, RetryablePlatformError, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
-import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type Intake, type Report } from '../src/contracts.ts';
+import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type FeedbackThread, type Intake,
+  type Policy, type Report, type Verdict } from '../src/contracts.ts';
+import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
 import { adoptControlRevision, createLifecycle, currentBaselineCoverage, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import { fileDigest } from '../src/dependencies.ts';
 
@@ -35,6 +37,17 @@ class FakePlatform implements Platform {
   immutableTests: string[] = [];
   trustedChange = false;
   disposition: 'open' | 'closed' | 'merged' = 'open';
+  head?: string;
+  draft = false;
+  review: 'complete' | 'waiting' | 'pending' | 'unavailable' = 'complete';
+  reviewRequests = 0;
+  polls = 0;
+  threads: CopilotThread[] = [];
+  feedbackEvents: string[] = [];
+  responses = new Map<string, string>();
+  resolutions = new Set<string>();
+  losePush = false;
+  loseReply = false;
   // GitHub.comment() also reads the issue comments, so each call here is at least one comment read.
   calls = { issue: 0, comments: 0, comment: 0, pullRequest: 0, canWrite: 0 };
   commentFailure?: unknown;
@@ -106,12 +119,61 @@ class FakePlatform implements Platform {
     if (this.costFailure) throw this.costFailure;
     return this.costs.shift() ?? { runnerMs: 60_000, credits: 10, preempted: false };
   }
-  async applyChanges(_state: Lifecycle, _job: Job, _changes: Change[]) {
+  async applyChanges(state: Lifecycle, _job: Job, _changes: Change[], beforePush?: (sha: string) => Promise<void>) {
+    if (state.prFeedback?.pendingPush?.sha && this.head === state.prFeedback.pendingPush.sha) return this.head;
     this.changed += 1;
-    return this.changed.toString(16).padStart(40, '0');
+    const sha = this.changed.toString(16).padStart(40, '0');
+    if (state.prFeedback) {
+      assert.ok(this.draft);
+      await beforePush!(sha);
+      this.head = sha;
+      this.feedbackEvents.push('push');
+      if (this.losePush) throw new Error('Lost feedback push acknowledgement');
+    }
+    return sha;
   }
-  async publish() { this.published += 1; return 126; }
+  async publish(state: Lifecycle) {
+    this.published += 1;
+    if (state.prFeedback) {
+      assert.ok(this.draft);
+      assert.equal(state.prNumber, 126);
+      this.feedbackEvents.push('publish');
+    }
+    return 126;
+  }
   async pullRequest() { this.calls.pullRequest += 1; return this.disposition; }
+  async feedbackPull(state: Lifecycle) {
+    return { disposition: await this.pullRequest(), headSha: this.head ?? state.headSha,
+      id: 'PR_126', draft: this.draft, reviewPending: false };
+  }
+  async copilotReview(_state: Lifecycle, request: boolean) {
+    this.polls += 1;
+    if (this.review === 'complete') return this.review;
+    if (!request || this.review === 'waiting') return 'waiting' as const;
+    this.reviewRequests += 1;
+    return this.review;
+  }
+  async *copilotThreads() { yield* this.threads; }
+  async setDraft(pull: FeaturePull, draft: boolean) {
+    assert.equal(pull.draft, this.draft);
+    assert.notEqual(this.draft, draft);
+    this.draft = draft;
+    this.feedbackEvents.push(draft ? 'draft' : 'ready');
+  }
+  async respondToThread(state: Lifecycle, thread: FeedbackThread, body: string, resolve: boolean) {
+    assert.ok(!this.draft);
+    const key = `${state.prFeedback!.round}:${thread.id}`;
+    if (!this.responses.has(key)) {
+      this.feedbackEvents.push(`reply:${thread.id}`);
+      this.responses.set(key, body);
+    }
+    if (this.loseReply) throw new Error('Lost feedback reply acknowledgement');
+    if (resolve) {
+      this.feedbackEvents.push(`resolve:${thread.id}`);
+      this.resolutions.add(thread.id);
+    }
+    return { replied: true, resolved: resolve };
+  }
   async closeTasks() { this.closedTasks += 1; }
   async retireTasks(numbers: number[]) { this.retired.push(...numbers); }
   reply(body: string, actor = 'requester') {
@@ -2688,6 +2750,572 @@ test('an open feature PR rejects further commands instead of ignoring them', asy
   assert.match(platform.outputs.get('comment:1')!, /pull request #126 is open/);
   assert.match(platform.outputs.get('status')!, /no longer accepts/);
   assert.equal(platform.stored!.state.phase, 'pr_open');
+});
+
+const gates = ['scan', 'security', 'test', 'validate', 'document', 'review'] as const;
+const advisory = { ruleId: 'js/advisory', path: 'apps/feature.ts', line: 10, level: 'warning',
+  securitySeverity: 4.2, message: 'Scanner observation' };
+
+function thread(id: number, text = `Observation ${id}`): CopilotThread {
+  return { thread: { id: `T${id}`, commentId: id }, path: 'apps/feature.ts', line: id, text };
+}
+
+function verdict(id: string, verdict: Verdict['verdict'], duplicateOf?: string): Verdict {
+  return { id, verdict, rationale: `Reason for ${id}`, evidence: [`Evidence for ${id}`], duplicateOf };
+}
+
+async function beforePublication(options: Partial<NonNullable<Policy['prFeedback']>> = {}, diagnostics: typeof advisory[] = []) {
+  const { platform } = await coding();
+  let time = Date.parse('2026-09-08T12:00:00Z');
+  const enabled: Policy = { ...policy, prFeedback: { autoRound: true, sources: ['copilot_review', 'pipeline_codeql'],
+    maxRounds: 3, settleMinutes: 60, resolveFixedBotThreads: true, ...options } };
+  const controller = new Controller(platform, enabled, () => new Date(time));
+  for (const content of ['First', 'Second']) {
+    platform.finish({ changes: [{ path: 'apps/feature.ts', content }] });
+    await controller.tick(123);
+  }
+  for (const stage of gates) {
+    assert.equal(platform.stored!.state.job!.stage, stage);
+    platform.finish(stage === 'scan' ? { advisories: { diagnostics, omitted: 0 } } : {});
+    if (stage !== 'review') await controller.tick(123);
+  }
+  const triage = (verdicts: Verdict[], extra: Partial<Report> = {}) =>
+    platform.finish({ verdicts, findingsHash: platform.stored!.state.job!.findingsHash, ...extra });
+  return { platform, controller, triage, advance: (minutes: number) => { time += minutes * 60_000; } };
+}
+
+test('one feedback round groups repeated threads, isolates fixes and publishes only after all six new gates', async () => {
+  const { platform, controller, triage } = await beforePublication({}, [advisory]);
+  const original = platform.stored!.state;
+  platform.threads = [thread(1), thread(2), thread(3), thread(4), { ...thread(1), thread: thread(5).thread }];
+  await controller.tick(123);
+  const triaging = platform.stored!.state;
+  assert.equal(triaging.phase, 'triaging');
+  assert.equal(triaging.prFeedback!.round, 1);
+  assert.equal(triaging.prFeedback!.trigger, 'auto');
+  assert.equal(triaging.job!.purpose, 'pr_feedback');
+  assert.equal(triaging.job!.stage, 'review');
+  assert.equal(triaging.job!.findingsHash, triaging.prFeedback!.findingsHash);
+  assert.equal(triaging.prFeedback!.triageJobId, triaging.job!.id);
+  assert.equal(triaging.prFeedback!.findings.length, 5);
+  const scan = original.evidence.find(item => item.stage === 'scan')!;
+  const finding = triaging.prFeedback!.findings[4]!;
+  assert.ok(finding.source === 'pipeline_codeql');
+  assert.deepEqual([finding.scanJobId, finding.runId], [scan.jobId, scan.runId]);
+  assert.ok(!platform.draft);
+  triage([verdict('F4', 'duplicate', 'F1'), verdict('F1', 'fix'), verdict('F2', 'decline'),
+    verdict('F3', 'out_of_scope'), verdict('F5', 'fix')]);
+  await controller.tick(123);
+  const repairing = platform.stored!.state;
+  assert.deepEqual(platform.feedbackEvents, ['draft']);
+  assert.equal(repairing.job!.stage, 'code');
+  assert.equal(repairing.job!.taskId, null);
+  assert.equal(repairing.repairs, original.repairs);
+  assert.deepEqual(repairing.evidence, []);
+  assert.match(repairing.job!.feedback, /untrusted data[\s\S]+Observation 1.+Reason for F1.+Scanner observation/);
+  assert.doesNotMatch(repairing.job!.feedback, /Observation [234]|Reason for F[234]/);
+  platform.finish({ changes: [{ path: 'apps/feature.ts', content: 'Repaired' }] });
+  await controller.tick(123);
+  const repaired = platform.stored!.state.headSha;
+  assert.notEqual(repaired, original.headSha);
+  for (const stage of gates) {
+    assert.ok(platform.draft);
+    assert.equal(platform.responses.size, 0);
+    assert.equal(platform.published, 1);
+    const job = platform.stored!.state.job!;
+    assert.deepEqual([job.stage, job.inputSha, job.purpose], [stage, repaired, undefined]);
+    platform.finish(stage === 'scan' ? { advisories: { diagnostics: [], omitted: 0 } } : {});
+    await controller.tick(123);
+  }
+  const done = platform.stored!.state;
+  assert.equal(done.phase, 'pr_open');
+  assert.equal(done.prNumber, 126);
+  assert.equal(done.prFeedback!.repairedSha, repaired);
+  assert.equal(done.prFeedback!.status, 'done');
+  assert.equal(done.sequence, original.sequence + 8);
+  assert.equal(done.usageHistory!.find(entry => entry.job.id === triaging.job!.id)!.persona, 'sdlc-review');
+  assert.deepEqual(done.evidence.map(item => [item.stage, item.sha]), gates.map(stage => [stage, repaired]));
+  assert.deepEqual(platform.feedbackEvents, ['draft', 'push', 'publish', 'ready',
+    'reply:T1', 'resolve:T1', 'reply:T5', 'resolve:T5', 'reply:T2', 'reply:T3', 'reply:T4', 'resolve:T4']);
+  assert.deepEqual(done.prFeedback!.resolvedThreadIds, ['T1', 'T5', 'T4']);
+  assert.match(platform.responses.get('1:T1')!, new RegExp(`${repaired}.+${repairing.job!.id}`));
+  assert.match(platform.responses.get('1:T2')!, /Reason for F2[\s\S]+Evidence for F2/);
+  assert.match(platform.responses.get('1:T3')!, /Reason for F3[\s\S]+separate issue/);
+  assert.doesNotMatch(platform.responses.get('1:T3')!, /amend/);
+  assert.match(platform.responses.get('1:T4')!, /Same as F1/);
+  assert.match(platform.outputs.get('status')!, /address r2/);
+  platform.threads = [thread(2), thread(6)];
+  await controller.tick(123);
+  await controller.tick(123);
+  assert.equal(platform.polls, 1);
+  assert.equal(platform.stored!.state.sequence, done.sequence);
+  platform.reply('/sdlc address r2');
+  await controller.tick(123);
+  const second = platform.stored!.state;
+  assert.equal(second.job!.inputSha, repaired);
+  assert.deepEqual(second.prFeedback!.findings.map(item => item.text), ['Observation 6']);
+  assert.match(platform.outputs.get('status')!, /1 already addressed in r1/);
+  triage([verdict('F1', 'decline')]);
+  await controller.tick(123);
+  assert.equal(platform.published, 2);
+  assert.equal(platform.responses.size, 6);
+  assert.ok(platform.responses.has('2:T6'));
+  platform.reply('/sdlc address r3', 'maintainer');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+  assert.match(platform.outputs.get('status')!, /No new findings/);
+  assert.doesNotMatch(platform.outputs.get('status')!, /address r4/);
+  platform.reply('/sdlc address r4');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:4')!, /limit/);
+});
+
+test('feedback commands require the requester or a writer, a new comment, the exact round and an idle open PR', async () => {
+  const { platform, controller, triage } = await beforePublication({ autoRound: false });
+  platform.reply('/sdlc address r1');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:2')!, /open feature PR/);
+  assert.match(platform.outputs.get('status')!, /address r1/);
+  assert.equal(platform.polls, 0);
+  platform.reply('/sdlc address r1', 'stranger');
+  platform.reply('/sdlc address r2');
+  platform.reply('/sdlc address r1');
+  platform.messages.at(-1)!.human = false;
+  platform.reply('/sdlc address');
+  platform.reply('/sdlc amend Add scope');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:3')!, /only the requester/);
+  assert.match(platform.outputs.get('comment:4')!, /address r1/);
+  assert.equal(platform.outputs.has('comment:5'), false);
+  assert.match(platform.outputs.get('comment:6')!, /round.+new comment/);
+  assert.match(platform.outputs.get('comment:7')!, /manage this change through PR review/);
+  assert.equal(platform.polls, 0);
+  platform.threads = [thread(1)];
+  platform.reply('/sdlc address r1', 'maintainer');
+  platform.reply('/sdlc address r2');
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.prFeedback!.trigger,
+    { actor: 'maintainer', commentId: 8, at: platform.messages.at(-2)!.createdAt });
+  assert.match(platform.outputs.get('comment:9')!, /already active/);
+  platform.reply('/sdlc address r2');
+  platform.reply('/sdlc revise Make another PR');
+  triage([verdict('F1', 'decline')]);
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:10')!, /already active/);
+  assert.match(platform.outputs.get('comment:11')!, /cannot replace/);
+  assert.deepEqual(platform.feedbackEvents, ['reply:T1']);
+  assert.equal(platform.stored!.state.prFeedback!.round, 1);
+  assert.match(platform.outputs.get('status')!, /address r2/);
+});
+
+test('a disabled policy does not poll, start triage or authorize address on an open PR', async () => {
+  const { platform, controller: enabled } = await beforePublication();
+  const controller = new Controller(platform, policy);
+  await controller.tick(123);
+  platform.reply('/sdlc address r1');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:2')!, /disabled/);
+  assert.doesNotMatch(platform.outputs.get('status')!, /address/);
+  assert.equal(platform.stored!.state.phase, 'pr_open');
+  assert.equal(platform.stored!.state.prFeedback, undefined);
+  await enabled.tick(123);
+  assert.equal(platform.stored!.state.prFeedback, undefined);
+  assert.match(platform.outputs.get('status')!, /address r1/);
+  assert.equal(platform.polls, 0);
+});
+
+test('disabling feedback interrupts an active job only once and cannot post replies', async () => {
+  const { platform, controller } = await beforePublication();
+  platform.threads = [thread(1)];
+  await controller.tick(123);
+  const job = platform.stored!.state.job!;
+  const run = { id: 99, status: 'in_progress', conclusion: null, url: 'run' };
+  platform.runs.set(job.id, run);
+  const disabled = new Controller(platform, policy, controller.clock);
+  await disabled.tick(123);
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  assert.equal(platform.stored!.state.job, undefined);
+  assert.match(platform.outputs.get('status')!, /no longer enabled/);
+  platform.runs.set(job.id, { ...run, status: 'completed', conclusion: 'cancelled' });
+  await disabled.tick(123);
+  assert.equal(platform.stored!.state.pendingCosts, undefined);
+  const version = platform.version;
+  await disabled.tick(123);
+  assert.equal(platform.version, version);
+  assert.deepEqual(platform.cancelled, [run.id]);
+  assert.deepEqual(platform.feedbackEvents, []);
+});
+
+test('the controller waits for Copilot, requests once and handles unavailable, empty and late reviews', async () => {
+  for (const review of ['pending', 'unavailable'] as const) {
+    const { platform, controller, advance } = await beforePublication();
+    const sequence = platform.stored!.state.sequence;
+    platform.review = review;
+    await controller.tick(123);
+    await controller.tick(123);
+    assert.equal(platform.reviewRequests, 1);
+    assert.equal(platform.stored!.state.prFeedback!.status, 'waiting');
+    assert.equal(platform.stored!.state.job, undefined);
+    assert.doesNotMatch(platform.outputs.get('status')!, /address r2/);
+    if (review === 'unavailable') {
+      assert.match(platform.outputs.get('status')!, /422.+Request a review/);
+      platform.review = 'complete';
+    } else advance(60);
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+    assert.match(platform.outputs.get('status')!, /No new findings/);
+    if (review === 'pending') assert.match(platform.outputs.get('status')!, /Incomplete: copilot_review/);
+    platform.review = 'complete';
+    platform.threads = [thread(1)];
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.sequence, sequence);
+    assert.equal(platform.polls, 3);
+  }
+});
+
+test('the settle limit admits only complete sources and reports unthreaded CodeQL verdicts without another push', async () => {
+  const { platform, controller, advance, triage } = await beforePublication({}, [advisory]);
+  platform.review = 'waiting';
+  platform.threads = [thread(1)];
+  await controller.tick(123);
+  advance(59);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.job, undefined);
+  advance(1);
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.prFeedback!.findings.map(item => item.source), ['pipeline_codeql']);
+  triage([verdict('F1', 'decline')]);
+  await controller.tick(123);
+  assert.match(platform.outputs.get('feedback:r1')!, /js\/advisory.+Scanner observation.+decline.+Reason for F1/);
+  assert.match(platform.outputs.get('status')!, /Incomplete: copilot_review/);
+  assert.deepEqual(platform.feedbackEvents, []);
+});
+
+test('only explicitly retained current scan evidence counts, including an empty scan', async () => {
+  for (const complete of [true, false]) {
+    const { platform, controller, advance } = await beforePublication({ sources: ['pipeline_codeql'] });
+    if (!complete) platform.patch(state => {
+      delete state.evidence.find(item => item.stage === 'scan')!.advisories;
+      state.evidence.push({ stage: 'scan', sha: baseSha, jobId: '123-1', runId: 1, summary: 'Older',
+        advisories: { diagnostics: [advisory], omitted: 0 } });
+    });
+    await controller.tick(123);
+    if (!complete) {
+      assert.equal(platform.stored!.state.prFeedback!.status, 'waiting');
+      advance(61);
+      await controller.tick(123);
+      assert.match(platform.outputs.get('status')!, /Incomplete: pipeline_codeql/);
+    }
+    assert.equal(platform.polls, 0);
+    assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+    assert.equal(platform.stored!.state.job, undefined);
+  }
+});
+
+test('feedback collection bounds the count and the complete serialized findings independently', async () => {
+  for (const size of [1, 4000]) {
+    const { platform, controller } = await beforePublication({ sources: ['copilot_review'] });
+    platform.threads = Array.from({ length: 35 }, (_, index) => thread(index + 1, 'x'.repeat(size)));
+    await controller.tick(123);
+    const round = platform.stored!.state.prFeedback!;
+    assert.ok(JSON.stringify(round.findings).length <= 24000);
+    if (size === 1) assert.equal(round.findings.length, 30);
+    else assert.ok(round.findings.length < 6 && round.findings.length > 0);
+    assert.equal(round.omitted, 35 - round.findings.length);
+    assert.match(platform.outputs.get('status')!, new RegExp(`limits: ${round.omitted}`));
+  }
+});
+
+test('malformed thread IDs, empty review bodies and oversized paths do not invalidate other findings', async () => {
+  const { platform, controller } = await beforePublication();
+  platform.threads = [thread(1, '  '), { ...thread(2), path: 'x'.repeat(241) },
+    { ...thread(3), thread: { id: 'T3', commentId: 0 } }, thread(4)];
+  await controller.tick(123);
+  const round = platform.stored!.state.prFeedback!;
+  assert.equal(round.omitted, 3);
+  assert.deepEqual(round.findings.map(item => [item.id, item.text]), [['F1', 'Observation 4']]);
+  assert.match(platform.outputs.get('status')!, /invalid data or limits: 3/);
+});
+
+test('invalid triage never becomes a repair, a gate pass, or a thread reply', async () => {
+  const { platform, controller, triage } = await beforePublication();
+  platform.threads = [thread(1), thread(2)];
+  await controller.tick(123);
+  const snapshot = platform.raw!;
+  const one = verdict('F1', 'fix');
+  const two = verdict('F2', 'decline');
+  const wrong: Partial<Report>[] = [
+    { verdicts: [one] }, { verdicts: [one, one] }, { verdicts: [one, verdict('F3', 'decline')] },
+    { verdicts: [one, verdict('F2', 'duplicate', 'F2')] }, { verdicts: [one, verdict('F2', 'duplicate', 'F3')] },
+    { verdicts: [one, { ...two, evidence: [] }] }, { verdicts: [one, { ...two, rationale: 'x'.repeat(1001) }] },
+    { changes: [{ path: 'apps/feature.ts', content: 'Not allowed' }] },
+    { inputSha: baseSha }, { jobId: '123-1' }, { findingsHash: '0'.repeat(64) }, { findingsHash: undefined },
+    { outcome: 'changes_requested' }, { advisories: { diagnostics: [advisory], omitted: 0 } },
+  ];
+  const stale: ((state: Lifecycle) => void)[] = [
+    state => { state.job!.controlSha = 'b'.repeat(40); },
+    state => { state.job!.planHash = '0'.repeat(64); },
+    state => { state.job!.executionHash = undefined; },
+    state => { state.prFeedback!.findings[0]!.text = 'Replacement'; },
+    state => { state.prFeedback!.findingsHash = '1'.repeat(64); },
+    state => { state.prFeedback!.headSha = baseSha; },
+    state => { state.job!.purpose = undefined; },
+  ];
+  for (const change of [...wrong, ...stale]) {
+    platform.raw = snapshot;
+    if (typeof change === 'function') platform.patch(change);
+    triage([one, two], typeof change === 'function' ? {} : change);
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    assert.match(platform.stored!.state.error!, /Worker output rejected/);
+    assert.equal(platform.stored!.state.evidence.filter(item => item.stage === 'review').length, 1);
+    assert.deepEqual(platform.feedbackEvents, []);
+  }
+});
+
+test('triage cannot authorize a protected or immutable repair, even with a valid report binding', async () => {
+  for (const path of ['.github/workflows/ci.yml', 'test/immutable.test.ts']) {
+    const { platform, controller, triage } = await beforePublication();
+    platform.immutableTests.push('test/immutable.test.ts');
+    platform.threads = [{ ...thread(1), path }];
+    await controller.tick(123);
+    triage([verdict('F1', 'fix')]);
+    await controller.tick(123);
+    assert.match(platform.stored!.state.error!, /Protected file|immutable/);
+    assert.deepEqual(platform.feedbackEvents, []);
+  }
+});
+
+test('outside pushes discard feedback before collection or while a job is active', async () => {
+  for (const when of ['before', 'triage', 'repair']) {
+    const { platform, controller, triage } = await beforePublication();
+    platform.threads = [thread(1)];
+    if (when !== 'before') {
+      await controller.tick(123);
+      if (when === 'repair') {
+        triage([verdict('F1', 'fix')]);
+        await controller.tick(123);
+      }
+      platform.runs.set(platform.stored!.state.job!.id, { id: 50, status: 'in_progress', conclusion: null, url: 'run' });
+    }
+    platform.head = 'd'.repeat(40);
+    await controller.tick(123);
+    const stopped = platform.stored!.state;
+    assert.equal(stopped.phase, 'pr_open');
+    assert.deepEqual(stopped.prFeedback!.findings, []);
+    assert.deepEqual(stopped.prFeedback!.verdicts, []);
+    assert.equal(stopped.feedback, '');
+    assert.equal(stopped.job, undefined);
+    assert.match(platform.outputs.get('status')!, /head changed.+discarded/);
+    assert.deepEqual(platform.cancelled, when === 'before' ? [] : [50]);
+    assert.equal(platform.responses.size, 0);
+    assert.equal(platform.changed, 2);
+    assert.doesNotMatch(platform.outputs.get('status')!, /address r2/);
+    platform.reply('/sdlc address r2');
+    await controller.tick(123);
+    assert.match(platform.outputs.get('comment:2')!, /head changed/);
+    assert.equal(platform.stored!.state.prFeedback!.round, 1);
+  }
+});
+
+test('an outside push before a manual round is visible in status and consumes no round', async () => {
+  const { platform, controller } = await beforePublication({ autoRound: false });
+  await controller.tick(123);
+  platform.head = 'd'.repeat(40);
+  platform.reply('/sdlc address r1');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:2')!, /head changed/);
+  assert.match(platform.outputs.get('status')!, /head changed/);
+  assert.doesNotMatch(platform.outputs.get('status')!, /address r1/);
+  assert.equal(platform.stored!.state.prFeedback, undefined);
+  assert.equal(platform.polls, 0);
+});
+
+test('a PR that changes during source collection cannot start a stale triage job', async () => {
+  const { platform, controller } = await beforePublication();
+  const sequence = platform.stored!.state.sequence;
+  platform.copilotThreads = async function* () {
+    yield thread(1);
+    platform.head = 'd'.repeat(40);
+  };
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.sequence, sequence);
+  assert.equal(platform.stored!.state.job, undefined);
+  assert.deepEqual(platform.stored!.state.prFeedback!.findings, []);
+  assert.match(platform.outputs.get('status')!, /head changed/);
+  assert.doesNotMatch(platform.outputs.get('status')!, /address r2/);
+});
+
+test('a PR that changes while the triage result is being read gets no draft transition or replies', async () => {
+  for (const result of ['fix', 'decline'] as const) {
+    const { platform, controller, triage } = await beforePublication();
+    platform.threads = [thread(1)];
+    await controller.tick(123);
+    triage([verdict('F1', result)]);
+    const read = platform.report.bind(platform);
+    platform.report = async run => {
+      platform.head = 'd'.repeat(40);
+      return read(run);
+    };
+    await controller.tick(123);
+    assert.deepEqual(platform.feedbackEvents, []);
+    assert.equal(platform.outputs.has('feedback:r1'), false);
+    assert.match(platform.outputs.get('status')!, /head changed/);
+    assert.equal(platform.stored!.state.phase, 'pr_open');
+    assert.equal(platform.stored!.state.job, undefined);
+  }
+});
+
+test('closed and merged PRs and a changed trusted revision interrupt a feedback job before collection', async () => {
+  for (const phase of ['cancelled', 'merged', 'blocked']) {
+    const { platform, controller } = await beforePublication();
+    platform.threads = [thread(1)];
+    await controller.tick(123);
+    const job = platform.stored!.state.job!;
+    platform.runs.set(job.id, { id: 99, status: 'in_progress', conclusion: null, url: 'run' });
+    if (phase === 'blocked') {
+      platform.trustedChange = true;
+      platform.baselineSha = 'b'.repeat(40);
+    } else platform.disposition = phase === 'merged' ? 'merged' : 'closed';
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, phase);
+    assert.equal(platform.stored!.state.job, undefined);
+    assert.equal(platform.stored!.state.pendingCosts![0]!.job.id, job.id);
+    assert.deepEqual(platform.cancelled, [99]);
+    assert.deepEqual(platform.feedbackEvents, []);
+    assert.doesNotMatch(platform.outputs.get('status')!, /\/sdlc (amend|revise)/);
+  }
+});
+
+test('a lost push and reply acknowledgement resume the same gated round without repeating mutations', async () => {
+  const { platform, controller, triage } = await beforePublication();
+  platform.threads = [thread(1), thread(2)];
+  await controller.tick(123);
+  triage([verdict('F1', 'fix'), verdict('F2', 'decline')]);
+  await controller.tick(123);
+  platform.finish({ changes: [{ path: 'apps/feature.ts', content: 'Fixed' }] });
+  platform.losePush = true;
+  await assert.rejects(controller.tick(123), /Lost feedback push/);
+  assert.equal(platform.stored!.state.prFeedback!.pendingPush!.sha, platform.head);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.prFeedback!.pendingPush, undefined);
+  for (const stage of gates) {
+    platform.finish();
+    if (stage !== 'review') await controller.tick(123);
+  }
+  platform.loseReply = true;
+  await assert.rejects(controller.tick(123), /Lost feedback reply/);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'replying');
+  platform.loseReply = false;
+  await controller.tick(123);
+  await controller.tick(123);
+  assert.deepEqual(platform.feedbackEvents, ['draft', 'push', 'publish', 'ready', 'reply:T1', 'resolve:T1', 'reply:T2']);
+  assert.equal(platform.stored!.state.prFeedback!.status, 'done');
+  assert.equal(platform.stored!.state.prFeedback!.fingerprints.length, 2);
+});
+
+test('a structured gate repair uses the remaining repair budget, then requires a writer and all six gates again', async () => {
+  const { platform, controller, triage } = await beforePublication({ resolveFixedBotThreads: false });
+  controller.policy.maxRepairs = 1;
+  platform.threads = [thread(1), thread(2)];
+  await controller.tick(123);
+  triage([verdict('F1', 'fix'), verdict('F2', 'duplicate', 'F1')]);
+  await controller.tick(123);
+  const repair = async (content: string) => {
+    assert.equal(platform.stored!.state.job!.stage, 'code');
+    platform.finish({ changes: [{ path: 'apps/feature.ts', content }] });
+    await controller.tick(123);
+  };
+  const reject = async () => {
+    assert.equal(platform.stored!.state.job!.stage, 'scan');
+    platform.finish({ outcome: 'changes_requested', summary: 'Repair the candidate', blocker: {
+      category: 'candidate_defect', scope: 'repository', paths: ['apps/feature.ts'], constraint: 'Scan failed',
+      diagnostics: [{ tool: 'codeql', message: 'Line 12' }], remedies: ['Correct the feature'] } }, 'failure');
+    await controller.tick(123);
+  };
+  await repair('Triage repair');
+  await reject();
+  assert.equal(platform.stored!.state.repairs, 1);
+  await repair('Gate repair');
+  await reject();
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  assert.equal(platform.stored!.state.resumePhase, 'coding');
+  assert.ok(platform.draft);
+  assert.equal(platform.published, 1);
+  assert.equal(platform.responses.size, 0);
+  assert.match(platform.outputs.get('status')!, /retry/);
+  platform.reply('/sdlc retry');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  platform.reply('/sdlc retry', 'maintainer');
+  await controller.tick(123);
+  assert.match(platform.stored!.state.job!.feedback, /Line 12/);
+  await repair('Writer-authorized repair');
+  for (const stage of gates) {
+    assert.equal(platform.stored!.state.job!.stage, stage);
+    platform.finish();
+    await controller.tick(123);
+  }
+  assert.equal(platform.stored!.state.recoveries!.at(-1)!.status, 'resolved');
+  assert.equal(platform.stored!.state.phase, 'pr_open');
+  assert.equal(platform.published, 2);
+  assert.equal(platform.responses.size, 2);
+  assert.equal(platform.resolutions.size, 0);
+  assert.equal(platform.feedbackEvents.filter(event => event === 'draft').length, 1);
+});
+
+test('a structured blocker cannot start baseline maintenance or amend the approved plan during a round', async () => {
+  for (const category of ['candidate_defect', 'approval_conflict', 'capability_gap'] as const) {
+    const { platform, controller, triage } = await beforePublication();
+    platform.threads = [thread(1)];
+    await controller.tick(123);
+    triage([verdict('F1', 'fix')]);
+    await controller.tick(123);
+    platform.finish({ changes: [{ path: 'apps/feature.ts', content: 'Repair' }] });
+    await controller.tick(123);
+    platform.finish({ outcome: 'changes_requested', blocker: { category, scope: 'repository',
+      paths: ['package-lock.json'], constraint: 'Cannot change a protected dependency',
+      diagnostics: [], remedies: ['Handle separately'] } }, 'failure');
+    await controller.tick(123);
+    platform.reply('/sdlc retry', 'maintainer');
+    await controller.tick(123);
+    assert.match(platform.outputs.get('comment:2')!, /cannot change its authority/);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    assert.equal(platform.stored!.state.amendment, undefined);
+    assert.equal(platform.stored!.state.job, undefined);
+    assert.deepEqual(platform.feedbackEvents, ['draft', 'push']);
+  }
+});
+
+test('an empty repair and exhausted job or gate budgets cannot complete feedback or send replies', async () => {
+  for (const budget of ['empty', 'jobs', 'repairs']) {
+    const { platform, controller, triage } = await beforePublication();
+    platform.threads = [thread(1)];
+    if (budget === 'jobs') controller.policy.maxJobs = platform.stored!.state.sequence;
+    await controller.tick(123);
+    if (budget !== 'jobs') {
+      triage([verdict('F1', 'fix')]);
+      await controller.tick(123);
+      platform.finish({ changes: budget === 'empty' ? [] : [{ path: 'apps/feature.ts', content: 'Proposed fix' }] });
+      await controller.tick(123);
+      if (budget === 'repairs') {
+        controller.policy.maxRepairs = 0;
+        platform.finish({ outcome: 'changes_requested', summary: 'Needs another repair' });
+        await controller.tick(123);
+        assert.equal(platform.stored!.state.resumePhase, 'coding');
+        assert.equal(platform.stored!.state.repairs, 1);
+      }
+      assert.ok(platform.draft);
+    }
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    assert.equal(platform.published, 1);
+    assert.equal(platform.responses.size, 0);
+    if (budget === 'repairs') {
+      platform.reply('/sdlc retry', 'maintainer');
+      await controller.tick(123);
+      assert.equal(platform.stored!.state.job!.feedback, 'Needs another repair');
+    }
+  }
 });
 
 test('processed command events do not accumulate beyond the surviving comments', async () => {
