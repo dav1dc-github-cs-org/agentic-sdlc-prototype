@@ -159,7 +159,7 @@ planning stops execution until the request is replanned.
 | `/sdlc approve-amendment vN` | Requester or writer; writer when specified | Approve the exact amendment and integration |
 | `/sdlc reject-amendment vN` | Same required authority | Reject without discarding source |
 | `/sdlc propose-maintenance JOB HASH` | Repository writer | Explicitly publish the exact baseline repair as a draft PR |
-| `/sdlc pause` | Requester or writer | Invalidate active work and pause |
+| `/sdlc pause` | Requester or writer | Invalidate active work and pause; rejected for a blocked or paused lifecycle |
 | `/sdlc resume` | Repository writer | Resume with a new job |
 | `/sdlc retry` | Repository writer | Retry eligible legacy or infrastructure blocks; cannot override a structured decision |
 | `/sdlc cancel` | Requester or writer | Stop the lifecycle permanently |

@@ -1021,6 +1021,10 @@ flowchart TD
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
   budgets, and rejects unresolved structured decisions or exhausted recoveries.
+  Pause rejects a blocked or paused lifecycle. A blocked lifecycle has no
+  active work, and a pause of it would let resume restart the stored stage
+  without the retry checks. The rejection lists the commands that the state
+  accepts, from the same rule as the status `Controls:` line.
 - **Late output:** interruption retains any unsettled cost identity and clears
   the active job in one state write before requesting worker cancellation.
   Late costs can be collected; late results cannot authorize their own acceptance.

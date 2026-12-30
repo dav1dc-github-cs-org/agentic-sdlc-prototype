@@ -89,6 +89,14 @@ function retryRefusal(state: Lifecycle): string | undefined {
   return undefined;
 }
 
+// Shared by /sdlc pause and the status controls. A blocked lifecycle has no active work, and a pause of it would let
+// /sdlc resume restart the stored stage without the retry checks.
+function pauseRefusal(state: Lifecycle): string | undefined {
+  if (state.phase === 'blocked') return 'A blocked lifecycle has no active work to pause';
+  if (state.phase === 'paused') return 'Lifecycle is already paused';
+  return undefined;
+}
+
 function transientPlatformError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const candidate = error as Error & { status?: unknown; code?: unknown; cause?: { code?: unknown };
@@ -271,6 +279,8 @@ export class Controller {
             if (run && run.status !== 'completed') await this.platform.cancelRun(run.id);
           }
         } else if (command.kind === 'cancel' || command.kind === 'pause') {
+          const refusal = command.kind === 'pause' ? pauseRefusal(state) : undefined;
+          if (refusal) throw new Error(`${refusal}. ${this.controls(state)}`);
           await this.interrupt(record, command.kind === 'pause' ? 'paused' : 'cancelled');
         } else {
           if (!maintainer) throw new Error('Only maintainers can resume or retry execution');
@@ -914,7 +924,7 @@ export class Controller {
     }
     if (state.phase === 'paused' && state.resumePhase) commands.push('`/sdlc resume` (maintainer)');
     if (!retryRefusal(state)) commands.push('`/sdlc retry` (maintainer)');
-    if (!['paused', 'blocked'].includes(state.phase)) commands.push('`/sdlc pause`');
+    if (!pauseRefusal(state)) commands.push('`/sdlc pause`');
     if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
     commands.push('`/sdlc revise <feedback>`', '`/sdlc cancel`');
     return `Controls: ${commands.join(', ')}.`;

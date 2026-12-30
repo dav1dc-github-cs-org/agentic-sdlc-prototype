@@ -1022,6 +1022,16 @@ match a new key, so a recovery that is active during the upgrade can get one
 more automatic attempt. The `maxJobAttempts` and `maxRepairs` budgets still
 apply.
 
+The controller now rejects `/sdlc pause` for a blocked or paused lifecycle.
+This rule adds no field, so no record changes. A record that a pause moved from
+`blocked` before the upgrade has no marker, and a writer's `/sdlc resume` can
+still return it to its stored stage one time without the retry checks. Before
+you resume a paused lifecycle after the upgrade, read the issue. If the
+lifecycle was blocked before the pause and its status comment lists a recovery
+in `waiting_approval`, `waiting_maintainer`, `exhausted`, or `rejected`, do not
+resume it. Use `/sdlc amend <feedback>`, `/sdlc revise <feedback>`, or
+`/sdlc cancel` instead.
+
 For an existing installation:
 
 1. Set `SDLC_ENABLED=false`. Wait for running controller and worker jobs to
@@ -1076,6 +1086,10 @@ be run manually from the Actions tab, optionally for one issue, one
 - The status comment's `Controls:` line lists only the commands that the
   current state accepts. For example, it omits `/sdlc retry` while a recovery
   record rejects it, and lists `/sdlc amend <feedback>` only after a plan approval.
+- `/sdlc pause` stops active work only. The controller rejects it for a blocked
+  or paused lifecycle, and the reply lists the commands that the state accepts.
+  Thus a pause and a resume cannot restart a stage that `/sdlc retry` rejects.
+  A pause still works while a task-local recovery waits and other ready work runs.
 - A comment from the requester or a writer that starts with `/sdlc` but matches
   no command form gets one `Command rejected:` reply with the correct form. The
   controller records the comment and does not read edited comments, so post the
