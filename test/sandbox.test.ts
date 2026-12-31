@@ -43,8 +43,8 @@ test('a sandboxed command runs as the test user with a read-only system, hidden 
   const properties = options.flatMap((option, index) => options[index - 1] === '--property' ? [option] : []);
   for (const property of ['ProtectSystem=strict', 'ProtectHome=tmpfs', 'BindReadOnlyPaths=/home/runner/work/r/r/source',
     'ReadWritePaths=/srv/sdlc-test/1-raw /srv/sdlc-test/1-tap', 'PrivateTmp=yes', 'PrivateNetwork=yes', 'PrivateDevices=yes',
-    'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes', 'ProtectProc=invisible', 'KillMode=control-group',
-    'RuntimeMaxSec=1.5s', 'TimeoutStopSec=10s']) {
+    'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'RestrictSUIDSGID=yes', 'ProtectProc=invisible',
+    'KillMode=control-group', 'RuntimeMaxSec=1.5s', 'TimeoutStopSec=10s']) {
     assert.ok(properties.includes(property), property);
   }
   assert.throws(() => sandboxArguments(sandbox, { ...plan, readOnly: ['/home/runner/my repo'] }, ['/opt/node'], 1_500),

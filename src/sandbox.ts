@@ -71,12 +71,15 @@ export function sandboxDirectories(sandbox: Sandbox, names: string[]): Record<st
 
 // ProtectSystem=strict makes every file system read-only, and ProtectHome=tmpfs hides /home, /root, and /run/user
 // except the bound checkout. The unit has no network but loopback, no device, and no way to gain privileges.
+// systemd 259 leaves CAP_SETPCAP and CAP_SYS_ADMIN in the inheritable set of a unit that uses namespaces, so the
+// empty CapabilityBoundingSet also clears the inheritable set, and no capability can enter the unit.
 export function sandboxArguments(sandbox: Sandbox, plan: SandboxPlan, command: string[], timeoutMs: number): string[] {
   const properties = ['ProtectSystem=strict', 'ProtectHome=tmpfs', `BindReadOnlyPaths=${plan.readOnly.map(checkedPath).join(' ')}`,
     `ReadWritePaths=${plan.writable.map(checkedPath).join(' ')}`, 'PrivateTmp=yes', 'PrivateNetwork=yes', 'PrivateDevices=yes',
-    'PrivateIPC=yes', 'NoNewPrivileges=yes', 'RestrictSUIDSGID=yes', 'ProtectProc=invisible', 'ProtectKernelTunables=yes',
-    'ProtectKernelModules=yes', 'ProtectKernelLogs=yes', 'ProtectControlGroups=yes', 'ProtectClock=yes', 'ProtectHostname=yes',
-    'RestrictNamespaces=yes', 'RestrictRealtime=yes', 'LockPersonality=yes', 'UMask=0022', 'KillMode=control-group',
+    'PrivateIPC=yes', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'RestrictSUIDSGID=yes', 'ProtectProc=invisible',
+    'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes', 'ProtectControlGroups=yes',
+    'ProtectClock=yes', 'ProtectHostname=yes', 'RestrictNamespaces=yes', 'RestrictRealtime=yes', 'LockPersonality=yes',
+    'UMask=0022', 'KillMode=control-group',
     `RuntimeMaxSec=${timeoutMs / 1_000}s`, 'TimeoutStopSec=10s'];
   // The test file names come from the candidate, so systemd must not expand ${NAME} in them. Without --collect, a failed
   // unit stays loaded until the validator reads its result.
