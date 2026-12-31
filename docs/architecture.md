@@ -1018,6 +1018,10 @@ steps:
    - `PrivateNetwork` leaves only loopback. `PrivateDevices`, `PrivateIPC`,
      `NoNewPrivileges`, `RestrictSUIDSGID`, `ProtectProc=invisible`, and the
      kernel, clock, and namespace protections remove other access.
+   - An empty `CapabilityBoundingSet` removes all capabilities from the unit.
+     On systemd 259, a unit that uses namespaces otherwise keeps
+     `CAP_SETPCAP` and `CAP_SYS_ADMIN` in its inheritable set, and the probe
+     stops the gate.
    - The environment has only `PATH`, `HOME=/tmp`, `TMPDIR=/tmp`, `CI`, and
      `NODE_V8_COVERAGE`. The candidate chooses the test file names, so
      `--expand-environment=no` stops systemd from expanding `${NAME}` in them.
